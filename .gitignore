@@ -1,0 +1,15 @@
+.env*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.sqlite*
+*.db*
+*.backup*
+*.enc
+*.key
+backups/
+node_modules/
+dist/
+.DS_Store

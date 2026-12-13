@@ -1,0 +1,125 @@
+import asyncio
+import hmac
+import json
+from contextlib import asynccontextmanager
+
+from aiogram import Bot
+from aiogram.types import Update
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
+
+from .attendance import apply, parse, snapshot
+from .chat import deliver_one, extract, process_one, worker
+from .core import DB, Problem, Settings, require
+
+
+async def body(request):
+    try:
+        return await request.json()
+    except (ValueError, RecursionError):
+        raise Problem("Invalid input") from None
+
+
+def create_app(cfg=None, workers=True):
+    db = DB(cfg or Settings())
+
+    @asynccontextmanager
+    async def lifespan(app):
+        tasks = []
+        if workers:
+            bot = Bot(db.cfg.telegram_bot_token)
+            tasks = [
+                asyncio.create_task(worker(process_one, db)),
+                asyncio.create_task(worker(deliver_one, db, bot)),
+            ]
+        try:
+            yield
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if workers:
+                await bot.session.close()
+            await db.engine.dispose()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.db = db
+
+    @app.exception_handler(Problem)
+    async def problem(request, exc):
+        return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+    @app.exception_handler(IntegrityError)
+    async def conflict(request, exc):
+        return JSONResponse(
+            {"error": "That group or session time already exists."}, status_code=409
+        )
+
+    @app.exception_handler(ValidationError)
+    async def invalid(request, exc):
+        return JSONResponse(
+            {"error": "Check required fields, times and lengths."}, status_code=422
+        )
+
+    @app.get("/healthz")
+    async def health():
+        return {"ok": True}
+
+    @app.post("/telegram/webhook")
+    async def webhook(request: Request):
+        require(
+            hmac.compare_digest(
+                request.headers.get("x-telegram-bot-api-secret-token", "").encode(),
+                db.cfg.telegram_webhook_secret.encode(),
+            )
+        )
+        update = Update.model_validate(await body(request))
+        msg = extract(update)
+        async with db.transaction() as tx:
+            await tx.run(
+                "INSERT OR IGNORE INTO updates(id,payload) VALUES(?,?)",
+                update.update_id,
+                json.dumps(msg) if msg else None,
+            )
+        return {"ok": True}
+
+    @app.post("/api/session")
+    async def session(request: Request):
+        data = await body(request)
+        require(
+            isinstance(data, dict) and isinstance(data.get("initData"), str),
+            "Invalid launch",
+            401,
+        )
+        async with db.transaction() as tx:
+            return {"token": await tx.login(data["initData"])}
+
+    @app.get("/api/state")
+    async def state(request: Request):
+        async with db.transaction() as tx:
+            p = await tx.actor(request.headers.get("authorization", ""))
+            return JSONResponse(
+                await snapshot(tx, p), headers={"Cache-Control": "no-store"}
+            )
+
+    @app.post("/api/actions")
+    async def actions(request: Request):
+        data = await body(request)
+        async with db.transaction() as tx:
+            p = await tx.actor(request.headers.get("authorization", ""))
+            key = request.headers.get("idempotency-key")
+            if key:
+                require(len(key) <= 100, "Invalid key", 400)
+                inserted = await tx.run(
+                    "INSERT OR IGNORE INTO requests VALUES(?,?)", p["id"], key
+                )
+                require(
+                    inserted.rowcount, "Already submitted. Refresh to see changes.", 409
+                )
+            return await apply(tx, p, parse(data))
+
+    app.mount("/app", StaticFiles(directory="web/dist", html=True, check_dir=False))
+    return app
