@@ -89,7 +89,7 @@ def tools(role, pending):
                 ],
                 batch(
                     "draft_team",
-                    "One admin action. Use exact person and group names. Invite generates a shareable guest code for a calendar entry without a recipient. Revoke by guest name and entry.",
+                    "For group membership changes include one item per player, all adding to or all removing from one group. Use exact roster and group names. Clarify ambiguous matches or a count mismatch. Other admin actions take one item. Invite generates a shareable guest code for a calendar entry without a recipient. Revoke by guest name and entry.",
                     Team,
                 ),
                 batch(

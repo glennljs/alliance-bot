@@ -95,9 +95,9 @@ def label(e):
     return f"{e['start'].replace('T', ' ')} · {e['title']} · {e['location']}"
 
 
-def unique(rows, name):
+def unique(rows, name, *, kind="full"):
     matches = [p for p in rows if name and p["name"].casefold() == name.casefold()]
-    require(len(matches) == 1, "Please specify a unique full name.")
+    require(len(matches) == 1, f"Please specify a unique {kind} name.")
     return matches[0]
 
 
@@ -246,6 +246,57 @@ def edit(events, item, local):
     return cmd.model_dump(), "Update · " + label(original) + "\n" + "\n".join(lines)
 
 
+def player_command(person, role, groups):
+    return SavePlayer(
+        kind="player",
+        role=role,
+        groups=sorted(groups),
+        active=bool(person["active"]),
+        **{k: person[k] for k in ("id", "name", "gender", "version")},
+    ).model_dump()
+
+
+def membership_changes(data, items):
+    first = items[0]
+    require(first.group, "Which group should I update?")
+    group = unique(data["groups"], first.group, kind="group")
+    add = first.action == "add_to_group"
+    seen = set()
+    actions = []
+    unchanged = []
+    for item in items:
+        require(
+            item.action == first.action
+            and item.group
+            and item.group.casefold() == group["name"].casefold()
+            and item.entry is None,
+            "Choose one group and either add or remove players in each request.",
+        )
+        person = unique(data["players"], item.person)
+        require(
+            person["role"] in ("member", "admin"),
+            "Only approved team members can be assigned to groups.",
+        )
+        require(person["id"] not in seen, "List each player only once.")
+        seen.add(person["id"])
+        groups = set(person["groups"])
+        if (group["id"] in groups) == add:
+            unchanged.append(person["name"])
+            continue
+        (groups.add if add else groups.remove)(group["id"])
+        actions.append(player_command(person, person["role"], groups))
+    require(actions, "All requested memberships are already up to date.")
+    count = len(actions)
+    lines = [
+        f"{'Add' if add else 'Remove'} {count} {'player' if count == 1 else 'players'} {'to' if add else 'from'} {group['name']}"
+    ]
+    lines.extend("• " + action["name"] for action in actions)
+    if unchanged:
+        lines.append("Already up to date · " + ", ".join(unchanged))
+    lines.append("Other group memberships stay unchanged.")
+    return actions, lines
+
+
 def team(data, events, item, local):
     action = item.action
     if action == "create_group":
@@ -259,33 +310,14 @@ def team(data, events, item, local):
         return Group(
             kind="group", name=item.group
         ).model_dump(), f"Create group · {item.group}"
-    if action in ("approve", "add_to_group", "remove_from_group", "revoke_guest"):
+    if action == "approve":
         person = unique(data["players"], item.person)
-        if action != "revoke_guest":
-            groups = set(person["groups"])
-            role = person["role"]
-            if action == "approve":
-                require(
-                    role == "pending", "Only pending registrations can be approved."
-                )
-                role = "member"
-                line = f"Approve {person['name']} as member"
-            else:
-                require(role in ("member", "admin"))
-                gid = unique(data["groups"], item.group)["id"]
-                add = action == "add_to_group"
-                require(
-                    (gid in groups) != add, "That membership is already up to date."
-                )
-                (groups.add if add else groups.remove)(gid)
-                line = f"{'Add' if add else 'Remove'} {person['name']} {'to' if add else 'from'} {item.group}"
-            return SavePlayer(
-                kind="player",
-                role=role,
-                groups=sorted(groups),
-                active=bool(person["active"]),
-                **{k: person[k] for k in ("id", "name", "gender", "version")},
-            ).model_dump(), line
+        require(
+            person["role"] == "pending", "Only pending registrations can be approved."
+        )
+        return player_command(
+            person, "member", person["groups"]
+        ), f"Approve {person['name']} as member"
     e = entry(events, item.entry)
     require(
         not e["cancelled"] and e["start"] > local, "Select an upcoming active event."
@@ -295,6 +327,7 @@ def team(data, events, item, local):
             kind="invite", event=e["id"], version=e["version"]
         ).model_dump(), "Create guest invitation · " + label(e)
     if action == "revoke_guest":
+        person = unique(data["players"], item.person)
         invites = [
             i
             for i in data["invites"]
@@ -309,7 +342,7 @@ def team(data, events, item, local):
         (item.audience == "group") == bool(item.group),
         "Choose everyone or specify one group.",
     )
-    group = unique(data["groups"], item.group) if item.group else None
+    group = unique(data["groups"], item.group, kind="group") if item.group else None
     gid = group["id"] if group else None
     audience = "Group · " + group["name"] if group else "Everyone"
     audience += " · unanswered only" if action == "remind" else " · attending only"
@@ -343,12 +376,31 @@ def team(data, events, item, local):
     ), line
 
 
+def reviewed(actions, lines):
+    preview = "Review before saving\n" + "\n".join(lines)
+    require(len(preview) <= 3300, "Split this into smaller changes.")
+    return dict(actions=actions, preview=preview)
+
+
 def build(data, local, tool, items, previous=None):
     require(allowed(data, "reply"))
     require(
         type(items) is list and 1 <= len(items) <= 32, "Review 1 to 32 changes at once."
     )
     events = calendar(data)
+    if tool != "draft_rsvps":
+        require(allowed(data, "manage"))
+    if tool in ("draft_team", "draft_notice"):
+        model = Notice if tool == "draft_notice" else Team
+        changes = [model.model_validate(raw) for raw in items]
+        if changes[0].action in ("add_to_group", "remove_from_group"):
+            return reviewed(*membership_changes(data, changes))
+        require(
+            len(changes) == 1,
+            "Only group membership changes can include multiple players. Request other team actions separately.",
+        )
+        cmd, line = team(data, events, changes[0], local)
+        return reviewed([cmd], [line])
     prior = {
         c["event"]: c
         for c in (previous or {}).get("actions", [])
@@ -365,22 +417,16 @@ def build(data, local, tool, items, previous=None):
             cmd, line = vote(data, e, item, prior.get(e["id"]))
             key = e["id"]
         else:
-            require(allowed(data, "manage"))
-            if tool in EVENT_TOOLS:
-                change = EVENT_TOOLS[tool].model_validate(raw)
-                if (
-                    isinstance(change, Status)
-                    and change.action == "cancel"
-                    and entry(events, change.entry)["cancelled"]
-                ):
-                    continue
-                cmd, line = edit(events, change, local)
-                key = cmd.get("event") or cmd.get("id") or cmd["start"]
-            else:
-                require(tool in ("draft_team", "draft_notice") and len(items) == 1)
-                model = Notice if tool == "draft_notice" else Team
-                cmd, line = team(data, events, model.model_validate(raw), local)
-                key = 0
+            require(tool in EVENT_TOOLS, "Unknown event action.")
+            change = EVENT_TOOLS[tool].model_validate(raw)
+            if (
+                isinstance(change, Status)
+                and change.action == "cancel"
+                and entry(events, change.entry)["cancelled"]
+            ):
+                continue
+            cmd, line = edit(events, change, local)
+            key = cmd.get("event") or cmd.get("id") or cmd["start"]
         require(key not in seen, "Choose one change per event.")
         seen.add(key)
         actions.append(cmd)
@@ -391,6 +437,4 @@ def build(data, local, tool, items, previous=None):
             len({a["kind"] for a in actions}) == 1,
             "Review one event operation at a time.",
         )
-    preview = "Review before saving\n" + "\n".join(lines)
-    require(len(preview) <= 3300, "Split this into smaller changes.")
-    return dict(actions=actions, preview=preview)
+    return reviewed(actions, lines)

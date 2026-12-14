@@ -103,6 +103,8 @@ Eligible private messages use natural-language chat by default. Supply `OPENROUT
 
 The app keeps up to three recent exchanges and a pending preview per player, expiring after 15 minutes of inactivity. Review every proposed change and every recipient. Only the latest Confirm button applies a chat draft. A change to the visible snapshot can invalidate it. Processing a new free-text message disables the previous buttons before the model call. If a correction fails or prompts a clarification, repeat the correction or ask to review the draft again. Check the dates, status, times and recipients on the new preview before confirming.
 
+Admins can add or remove up to 32 players from one group per chat request. Check the names and count before tapping Confirm. The preview lists players already in the requested state separately. All changes apply together and preserve other group memberships.
+
 ## Event model and upgrades
 
 For a database on revision 003, stop the old worker and back up the database before upgrading. Run `uv run alembic upgrade head` from the repository root before starting the updated service. Rebuild the Mini App with `npm --prefix web run build`. Revision 004 keeps titles, dates and RSVPs. It maps titles containing scrim, tournament or cohesion to the corresponding type and defaults other titles to Training. Check the inferred types in Events. Downgrading removes the new event fields and roster history.

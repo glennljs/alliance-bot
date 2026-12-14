@@ -407,3 +407,101 @@ async def test_invalid_rsvp_gets_no_draft(team, fields):
     with pytest.raises(hybrid.Problem) as caught:
         await hybrid.turn(team, LOCAL, "Change my attendance", [], None, send)
     assert "one change per event" not in str(caught.value)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_bulk_group_confirmation(api, chat, monkeypatch, conflict):
+    owner, _, send = chat
+    names = ["Ben Tan", "Ben Lee", "Ben Koh", "Ben Lim"]
+    async with api.db.transaction() as tx:
+        await tx.run("INSERT INTO groups VALUES(1,'Mixed'),(2,'Div 1')")
+        for i, name in enumerate(names, 20):
+            await tx.run(
+                "INSERT INTO players(tg,name,role,active) VALUES(?,?,'member',?)",
+                i,
+                name,
+                int(i != 23),
+            )
+            await tx.run(
+                "INSERT INTO memberships SELECT id,1 FROM players WHERE tg=?", i
+            )
+
+    async def model(cfg, messages, options):
+        action = (
+            "remove_from_group"
+            if messages[-1]["content"].startswith("remove")
+            else "add_to_group"
+        )
+        items = [dict(action=action, person=name, group="div 1") for name in names]
+        return dict(
+            tool_calls=[
+                dict(
+                    function=dict(
+                        name="draft_team", arguments=json.dumps(dict(items=items))
+                    )
+                )
+            ]
+        )
+
+    monkeypatch.setattr(hybrid, "complete", model)
+
+    async def members():
+        return {
+            p["name"]: (sorted(p["groups"]), p["active"], p["version"])
+            for p in (await state(api, owner)).json()["players"]
+            if p["name"] in names
+        }
+
+    before = await members()
+    preview = await send("add all 4 bens to group div 1")
+    assert "Add 4 players to Div 1" in preview["text"]
+    assert all(name in preview["text"] for name in names)
+    assert await members() == before
+    if conflict:
+        # Fail the fourth write after the first three have run.
+        async with api.db.transaction() as tx:
+            await tx.run("""CREATE TRIGGER fail_last BEFORE UPDATE ON players
+                WHEN OLD.name='Ben Lim' BEGIN SELECT RAISE(ABORT, 'conflict'); END""")
+    token = preview["buttons"][0][0][1]
+    result = await send(token, True)
+    if conflict:
+        assert "Unable to save" in result["text"]
+        assert await members() == before
+        return
+    assert "Saved 4" in result["text"]
+    assert await members() == {
+        n: ([1, 2], active, v + 1) for n, (_, active, v) in before.items()
+    }
+    assert "expired" in (await send(token, True))["text"]
+    removal = await send("remove all 4 bens from div 1")
+    assert "Remove 4 players from Div 1" in removal["text"]
+    assert "Saved 4" in (await send(removal["buttons"][0][0][1], True))["text"]
+    assert await members() == {
+        n: ([1], active, v + 2) for n, (_, active, v) in before.items()
+    }
+
+
+def test_membership_batch_validation(team):
+    add = dict(action="add_to_group", person="Player 11", group="Juniors")
+
+    def plan(*items):
+        return hybrid.build(team, LOCAL, "draft_team", list(items))
+
+    partial = plan(add, dict(add, person="Player 22"))
+    assert len(partial["actions"]) == 1
+    assert "Already up to date · Player 22" in partial["preview"]
+    for second, message in [
+        (add, "only once"),
+        (dict(add, person="Missing"), "unique full name"),
+        (dict(add, person="Player 33"), "approved"),
+        (dict(add, group="Mixed"), "one group"),
+        (dict(add, action="remove_from_group"), "one group"),
+        (dict(action="approve", person="Player 33"), "one group"),
+    ]:
+        with pytest.raises(hybrid.Problem, match=message):
+            plan(add, second)
+    with pytest.raises(hybrid.Problem, match="already up to date"):
+        plan(dict(add, person="Player 22"))
+    team["role"] = "member"
+    with pytest.raises(hybrid.Problem, match="Access denied"):
+        plan(add, dict(add, person="Player 22"))
