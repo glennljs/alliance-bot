@@ -11,10 +11,10 @@ import {
 } from "lucide-react";
 import {
   type Props,
-  type Session,
-  type Player,
+  type TeamEvent,
+  type Participant,
   type Reply,
-  eligible,
+  participants,
   lookup,
   date,
   initials,
@@ -38,7 +38,7 @@ export function Badge({ reply: r }: { reply?: Reply }) {
     </span>
   );
 }
-export function Name({ p }: { p: Player }) {
+export function Name({ p }: { p: Participant }) {
   return (
     <span className="person">
       <i className={"avatar a" + (p.id % 5)}>{initials(p.name)}</i>
@@ -64,34 +64,49 @@ export function Matrix({ data: d, open }: Props) {
   const [month, setMonth] = useState(
     () => months.find((m) => m >= today.slice(0, 7)) || months.at(-1) || "",
   );
-  const [group, setGroup] = useState(0),
-    [active, setActive] = useState(true),
+  const [selectedGroup, setGroup] = useState(0),
+    [active, setActive] = useState(false),
     [override, setBy] = useState("");
+  const group = d.groups.some((g) => g.id === selectedGroup)
+    ? selectedGroup
+    : 0;
   const by = override || d.settings?.grouping || "gender";
   const selected = months.includes(month) ? month : months[0];
   const columns = events.filter((e) => e.start.startsWith(selected || ""));
-  const players = d.players.filter(
-    (p) =>
-      (!active || p.active) &&
-      (!group || p.groups.includes(group)) &&
-      columns.some((e) => eligible(p, e)),
-  );
   const get = lookup(d);
-  const genders = [...new Set(players.map((p) => p.gender))];
-  const sections = Object.groupBy(players, (p) =>
+  const roster = new Map(columns.map((e) => [e.id, participants(d, e)]));
+  const matches = (p: Participant) =>
+    (!active || p.active) && (!group || p.groups.includes(group));
+  const playerIds = new Set<number>();
+  const genders = new Set<string>();
+  const sections = new Map<string, Map<number, Participant>>();
+  const section = (p: Participant, e: TeamEvent) =>
     by === "gender"
       ? p.gender
       : by === "group"
-        ? d.groups
+        ? (e.history?.groups ?? d.groups)
             .filter((g) => p.groups.includes(g.id))
             .map((g) => g.name)
             .join(", ") || "Ungrouped"
-        : "All players",
-  );
+        : "All players";
+  for (const e of columns) {
+    for (const p of roster.get(e.id)!) {
+      if (!matches(p)) continue;
+      playerIds.add(p.id);
+      genders.add(p.gender);
+      const key = section(p, e);
+      if (!sections.has(key)) sections.set(key, new Map());
+      sections.get(key)!.set(p.id, p);
+    }
+  }
   const me = d.players.find((p) => p.id === d.me)!;
-  function total(e: Session, list: Player[]) {
-    const answers = list
-      .filter((p) => eligible(p, e))
+  function total(
+    e: TeamEvent,
+    include: (p: Participant) => boolean = () => true,
+  ) {
+    const answers = roster
+      .get(e.id)!
+      .filter((p) => matches(p) && include(p))
       .map((p) => get(e, p.id)?.answer);
     const count = answers.filter((a) => a === "yes" || a === "limited").length;
     return {
@@ -100,14 +115,18 @@ export function Matrix({ data: d, open }: Props) {
       blank: answers.filter((a) => !a).length,
     };
   }
-  function row(p: Player) {
+  function row(p: Participant, sectionName?: string) {
     const mine = p.id === d.me;
     return (
       <tr className={mine ? "mine" : ""} key={p.id}>
         <th scope="row">
           {mine ? (
             <span className="person">
-              <PenLine size={17} /> Your RSVP
+              <PenLine size={17} />
+              <span>
+                {p.name}
+                <small>Your RSVP</small>
+              </span>
             </span>
           ) : (
             <Name p={p} />
@@ -115,9 +134,14 @@ export function Matrix({ data: d, open }: Props) {
         </th>
         {columns.map((e) => {
           const r = get(e, p.id);
+          const current = roster
+            .get(e.id)!
+            .find((member) => member.id === p.id);
           return (
             <td key={e.id}>
-              {eligible(p, e) ? (
+              {current &&
+              (mine ||
+                (matches(current) && section(current, e) === sectionName)) ? (
                 <button
                   className="cell"
                   aria-label={
@@ -130,7 +154,7 @@ export function Matrix({ data: d, open }: Props) {
                   onClick={() =>
                     open({
                       type: mine ? "reply" : "detail",
-                      session: e,
+                      event: e,
                       reply: r,
                     })
                   }
@@ -148,7 +172,7 @@ export function Matrix({ data: d, open }: Props) {
     );
   }
   if (!events.length)
-    return <p>No open sessions. Check Sessions for the schedule.</p>;
+    return <p>No open events. Check Events for the schedule.</p>;
   const index = months.indexOf(selected);
   return (
     <>
@@ -221,14 +245,14 @@ export function Matrix({ data: d, open }: Props) {
             <tr>
               <th>
                 <span className="person">
-                  <UsersRound size={17} /> Players · {players.length}
+                  <UsersRound size={17} /> Players · {playerIds.size}
                 </span>
               </th>
               {columns.map((e) => (
                 <th key={e.id}>
                   <button
                     className="date"
-                    onClick={() => open({ type: "detail", session: e })}
+                    onClick={() => open({ type: "detail", event: e })}
                   >
                     {date(e)}
                     <small>
@@ -246,7 +270,7 @@ export function Matrix({ data: d, open }: Props) {
                 Attending<small>Limited · Waiting</small>
               </th>
               {columns.map((e) => {
-                const t = total(e, players);
+                const t = total(e);
                 return (
                   <td key={e.id}>
                     <strong>{t.count}</strong>
@@ -258,36 +282,34 @@ export function Matrix({ data: d, open }: Props) {
               })}
             </tr>
             {by !== "gender" &&
-              genders.map((g) => (
+              [...genders].map((g) => (
                 <tr className="section" key={g}>
                   <th>{g}</th>
                   {columns.map((e) => (
-                    <td key={e.id}>
-                      {
-                        total(
-                          e,
-                          players.filter((p) => p.gender === g),
-                        ).count
-                      }
-                    </td>
+                    <td key={e.id}>{total(e, (p) => p.gender === g).count}</td>
                   ))}
                 </tr>
               ))}
-            {Object.entries(sections).map(([name, list]) => (
+            {[...sections].map(([name, list]) => (
               <Section
                 key={name}
                 name={name}
-                list={list!}
+                list={[...list.values()]}
                 columns={columns}
-                total={total}
+                total={(e) => total(e, (p) => section(p, e) === name)}
                 me={d.me}
-                row={row}
+                row={(p) => row(p, name)}
               />
             ))}
           </tbody>
         </table>
       </div>
       <div className="legend">
+        {columns.some((e) => e.history?.estimated) && (
+          <p>
+            Some historical rosters are estimated. Open an event for details.
+          </p>
+        )}
         0.5 counts as one limited attendee. A dash means unanswered. Totals
         follow filters.
       </div>
@@ -303,11 +325,11 @@ function Section({
   row,
 }: {
   name: string;
-  list: Player[];
-  columns: Session[];
-  total: (e: Session, l: Player[]) => { count: number };
+  list: Participant[];
+  columns: TeamEvent[];
+  total: (e: TeamEvent) => { count: number };
   me: number;
-  row: (p: Player) => React.ReactNode;
+  row: (p: Participant) => React.ReactNode;
 }) {
   return (
     <>
@@ -316,7 +338,7 @@ function Section({
           {name} · {list.length}
         </th>
         {columns.map((e) => (
-          <td key={e.id}>{total(e, list).count}</td>
+          <td key={e.id}>{total(e).count}</td>
         ))}
       </tr>
       {list.filter((p) => p.id !== me).map(row)}

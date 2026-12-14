@@ -2,38 +2,39 @@ import { useState } from "react";
 import { ChevronRight, MapPin, Plus } from "lucide-react";
 import {
   type Props,
-  type Session,
+  type TeamEvent,
   type Save,
   type Reply,
   lookup,
-  date,
   labels,
-  eligible,
+  participants,
+  eventTypes,
+  eventTime,
 } from "./core";
 import { Badge, Name, note } from "./Matrix";
 
-export function Sessions({ data: d, open }: Props) {
+export function Events({ data: d, open }: Props) {
   const get = lookup(d);
   return (
     <section className="scroll">
       {d.role === "admin" && (
         <button className="primary" onClick={() => open({ type: "event" })}>
           <Plus />
-          New session
+          New event
         </button>
       )}
-      {!d.events.length && <p>No sessions yet.</p>}
+      {!d.events.length && <p>No events yet.</p>}
       {d.events.map((e) => (
         <button
           key={e.id}
           className="line"
-          onClick={() => open({ type: "detail", session: e })}
+          onClick={() => open({ type: "detail", event: e })}
         >
           <span>
             <b>{e.title}</b>
+            {e.title !== e.event_type && <small>{e.event_type}</small>}
             <small>
-              {date(e)} {e.start.slice(0, 4)} · {e.start.slice(-5)} ·{" "}
-              {e.location}
+              {eventTime(e)} · {e.location}
             </small>
           </span>
           {e.cancelled ? "Cancelled" : <Badge reply={get(e)} />}
@@ -46,12 +47,12 @@ export function Sessions({ data: d, open }: Props) {
 export function Detail({
   data: d,
   open,
-  session: e,
+  event: e,
   save,
   code,
-}: Props & { session: Session; save: Save; code: string }) {
+}: Props & { event: TeamEvent; save: Save; code: string }) {
   const get = lookup(d);
-  const list = d.players.filter((p) => eligible(p, e));
+  const list = participants(d, e);
   const attending = list.filter((p) =>
     ["yes", "limited"].includes(get(e, p.id)?.answer || ""),
   );
@@ -59,8 +60,12 @@ export function Detail({
   return (
     <>
       <h2>{e.title}</h2>
+      {e.title !== e.event_type && <p>{e.event_type}</p>}
+      {e.history?.estimated && (
+        <p>Estimated roster. Membership at the event was not recorded.</p>
+      )}
       <p>
-        {date(e)} {e.start.slice(0, 4)} · {e.start.slice(-5)} ({d.timezone})
+        {eventTime(e)} ({d.timezone})
       </p>
       <p className="flex items-center gap-2">
         <MapPin size={16} />
@@ -70,15 +75,17 @@ export function Detail({
         <b>Cancelled</b>
       ) : (
         <div className="flex gap-2 flex-wrap">
-          <button
-            className="primary"
-            onClick={() => open({ type: "reply", session: e, reply: get(e) })}
-          >
-            Your RSVP · {labels[get(e)?.answer || ""]}
-          </button>
+          {(!e.history || list.some((p) => p.id === d.me)) && (
+            <button
+              className="primary"
+              onClick={() => open({ type: "reply", event: e, reply: get(e) })}
+            >
+              Your RSVP · {labels[get(e)?.answer || ""]}
+            </button>
+          )}
           {admin && (
-            <button onClick={() => open({ type: "event", session: e })}>
-              Edit session
+            <button onClick={() => open({ type: "event", event: e })}>
+              Edit event
             </button>
           )}
         </div>
@@ -147,11 +154,11 @@ export function Detail({
   );
 }
 export function RSVP({
-  session: e,
+  event: e,
   reply: r,
   save,
 }: {
-  session: Session;
+  event: TeamEvent;
   reply?: Reply;
   save: Save;
 }) {
@@ -174,7 +181,7 @@ export function RSVP({
     >
       <h2>Your RSVP</h2>
       <p>
-        {date(e)} · {e.start.slice(-5)} · {e.title}
+        {eventTime(e)} · {e.title}
       </p>
       <div className="choices">
         {Object.entries(labels).map(([key, label]) => (
@@ -216,11 +223,11 @@ export function RSVP({
   );
 }
 export function Editor({
-  session: e,
+  event: e,
   zone,
   save,
 }: {
-  session?: Session;
+  event?: TeamEvent;
   zone: string;
   save: Save;
 }) {
@@ -228,15 +235,25 @@ export function Editor({
     <form
       onSubmit={(event) => {
         event.preventDefault();
+        const fields = new FormData(event.currentTarget);
         save({
           kind: "event",
           id: e?.id,
           version: e?.version,
-          ...Object.fromEntries(new FormData(event.currentTarget)),
+          ...Object.fromEntries(fields),
+          end: fields.get("end") || null,
         });
       }}
     >
-      <h2>{e ? "Edit" : "New"} session</h2>
+      <h2>{e ? "Edit" : "New"} event</h2>
+      <label>
+        Event type
+        <select name="event_type" defaultValue={e?.event_type ?? "Training"}>
+          {eventTypes.map((t) => (
+            <option key={t}>{t}</option>
+          ))}
+        </select>
+      </label>
       <label>
         Title
         <input name="title" maxLength={60} required defaultValue={e?.title} />
@@ -251,6 +268,16 @@ export function Editor({
         />
       </label>
       <label>
+        End · {zone} (optional)
+        <input type="datetime-local" name="end" defaultValue={e?.end ?? ""} />
+      </label>
+      {e && (
+        <p>
+          Rescheduling keeps all RSVPs, arrival and departure times, and
+          remarks.
+        </p>
+      )}
+      <label>
         Location
         <input
           name="location"
@@ -259,17 +286,17 @@ export function Editor({
           defaultValue={e?.location}
         />
       </label>
-      <button className="primary">Save session</button>
+      <button className="primary">Save event</button>
       {e && (
         <button
           type="button"
           className="danger"
           onClick={() =>
-            confirm("Cancel this session for everyone?") &&
+            confirm("Cancel this event for everyone?") &&
             save({ kind: "cancel", event: e.id, version: e.version })
           }
         >
-          Cancel session
+          Cancel event
         </button>
       )}
     </form>

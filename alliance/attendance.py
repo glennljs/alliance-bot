@@ -1,9 +1,11 @@
+import json
 from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter, model_validator
 
 from .core import allowed, require
+from .history import attach_history, freeze_due, local_time
 from .roster import (
     Command,
     Group,
@@ -44,17 +46,26 @@ class Reply(Command):
         return self
 
 
+LocalDateTime = Annotated[str, Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d$")]
+
+
 class Event(Command):
     kind: Literal["event"]
     id: Id | None = None
     version: Id | None = None
     title: Label
-    start: str = Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d$")
+    event_type: Literal["Training", "Scrim", "Tournament", "Cohesion"] = "Training"
+    start: LocalDateTime
+    end: LocalDateTime | None = None
     location: Label
 
     @model_validator(mode="after")
     def valid(self):
         datetime.strptime(self.start, "%Y-%m-%dT%H:%M")
+        if self.end is not None:
+            datetime.strptime(self.end, "%Y-%m-%dT%H:%M")
+            if self.end <= self.start:
+                raise ValueError("End must follow start")
         if bool(self.id) != bool(self.version):
             raise ValueError("Missing revision")
         return self
@@ -90,7 +101,7 @@ async def check_event(tx, p, c):
     require(allowed(p, "team") or await invited(tx, p, eid))
     event = await tx.one("SELECT * FROM events WHERE id=?", eid)
     current(event, c.event_version if isinstance(c, Reply) else c.version)
-    require(not event["cancelled"], "Session cancelled", 409)
+    require(not event["cancelled"], "Event cancelled", 409)
     if isinstance(c, Reply):
         old = await tx.one(
             "SELECT version FROM rsvps WHERE event=? AND player=?", eid, p["id"]
@@ -102,7 +113,7 @@ async def check_event(tx, p, c):
 async def apply(tx, p, c):
     if not isinstance(c, (Reply, Event, Cancel)):
         return await roster_action(tx, p, c)
-    await check_event(tx, p, c)
+    previous = await check_event(tx, p, c)
     if isinstance(c, Reply):
         eid = c.event
         await tx.run(
@@ -120,30 +131,65 @@ async def apply(tx, p, c):
     elif isinstance(c, Cancel):
         eid = c.event
         await tx.run("UPDATE events SET cancelled=1,version=version+1 WHERE id=?", eid)
-    elif c.id:
-        eid = c.id
-        await tx.run(
-            "UPDATE events SET title=?,start=?,location=?,version=version+1 WHERE id=?",
-            c.title,
-            c.start,
-            c.location,
-            eid,
-        )
     else:
-        eid = (
+        if c.id:
+            eid = c.id
+            # Older clients omit the new fields. Preserve type and duration on edits.
+            event_type = (
+                c.event_type
+                if "event_type" in c.model_fields_set
+                else previous["event_type"]
+            )
+            end = c.end
+            if "end" not in c.model_fields_set and previous["end"]:
+                duration = datetime.fromisoformat(
+                    previous["end"]
+                ) - datetime.fromisoformat(previous["start"])
+                end = (datetime.fromisoformat(c.start) + duration).isoformat(
+                    timespec="minutes"
+                )
             await tx.run(
-                "INSERT INTO events(title,start,location) VALUES(?,?,?)",
+                "UPDATE events SET title=?,start=?,location=?,event_type=?,end=?,version=version+1 WHERE id=?",
                 c.title,
                 c.start,
                 c.location,
+                event_type,
+                end,
+                eid,
             )
-        ).lastrowid
+        else:
+            eid = (
+                await tx.run(
+                    "INSERT INTO events(title,start,location,event_type,end) VALUES(?,?,?,?,?)",
+                    c.title,
+                    c.start,
+                    c.location,
+                    c.event_type,
+                    c.end,
+                )
+            ).lastrowid
+        if not c.id or previous["start"] != c.start:
+            await tx.run("DELETE FROM event_rosters WHERE event=?", eid)
+            if c.start <= local_time(tx):
+                await tx.run("INSERT INTO event_rosters VALUES(?,NULL,1)", eid)
     await tx.audit(p, c.kind, eid)
     return {"event": eid}
 
 
+def event_players(data, event):
+    if "history" in event:
+        return event["history"]["players"]
+    return [
+        p
+        for p in data["players"]
+        if p["role"] in ("admin", "member")
+        or (p["role"] == "guest" and event["id"] in p["events"])
+    ]
+
+
 async def snapshot(tx, p):
     require(allowed(p, "reply"))
+    await freeze_due(tx)
     team = allowed(p, "team")
     admin = allowed(p, "manage")
     data = dict(
@@ -182,27 +228,50 @@ async def snapshot(tx, p):
             if admin:
                 data["invites"].append(i)
         data["players"] = players
-        data[
-            "replies"
-        ] = await tx.rows("""SELECT r.* FROM rsvps r JOIN players p ON p.id=r.player
-            WHERE p.role IN ('admin','member') OR (p.role='guest' AND EXISTS
-            (SELECT 1 FROM invites i WHERE i.event=r.event AND i.player=r.player AND revoked=0))""")
+        await attach_history(tx, data["events"])
+        eligible = {
+            e["id"]: {player["id"] for player in event_players(data, e)}
+            for e in data["events"]
+        }
+        data["replies"] = [
+            r
+            for r in await tx.rows("SELECT * FROM rsvps")
+            if r["player"] == p["id"] or r["player"] in eligible[r["event"]]
+        ]
     else:
         data["events"] = await tx.rows(
             """SELECT e.* FROM events e JOIN invites i ON i.event=e.id
-            WHERE i.player=? AND revoked=0 ORDER BY start""",
+            WHERE i.player=? AND revoked=0 AND e.cancelled=0 ORDER BY start""",
             p["id"],
         )
         for e in data["events"]:
-            e["attendees"] = [
-                r["name"]
-                for r in await tx.rows(
-                    """SELECT p.name FROM rsvps r JOIN players p ON r.player=p.id
-                WHERE event=? AND answer IN ('yes','limited') AND (p.role IN ('admin','member') OR
-                (p.role='guest' AND EXISTS(SELECT 1 FROM invites i WHERE i.event=r.event AND i.player=p.id AND revoked=0))) ORDER BY name""",
-                    e["id"],
-                )
-            ]
+            # Reuse the historical population without exposing the roster to guests.
+            recorded = await tx.one(
+                "SELECT roster FROM event_rosters WHERE event=?", e["id"]
+            )
+            if recorded:
+                attending = {
+                    r["player"]
+                    for r in await tx.rows(
+                        "SELECT player FROM rsvps WHERE event=? AND answer IN ('yes','limited')",
+                        e["id"],
+                    )
+                }
+                e["attendees"] = [
+                    person["name"]
+                    for person in json.loads(recorded["roster"])["players"]
+                    if person["id"] in attending
+                ]
+            else:
+                e["attendees"] = [
+                    r["name"]
+                    for r in await tx.rows(
+                        """SELECT p.name FROM rsvps r JOIN players p ON r.player=p.id
+                    WHERE event=? AND answer IN ('yes','limited') AND (p.role IN ('admin','member') OR
+                    (p.role='guest' AND EXISTS(SELECT 1 FROM invites i WHERE i.event=r.event AND i.player=p.id AND revoked=0))) ORDER BY name""",
+                        e["id"],
+                    )
+                ]
             reply = await tx.one(
                 "SELECT * FROM rsvps WHERE player=? AND event=?", p["id"], e["id"]
             )

@@ -55,7 +55,7 @@ def create_app(cfg=None, workers=True):
     @app.exception_handler(IntegrityError)
     async def conflict(request, exc):
         return JSONResponse(
-            {"error": "That group or session time already exists."}, status_code=409
+            {"error": "That group or event time already exists."}, status_code=409
         )
 
     @app.exception_handler(ValidationError)

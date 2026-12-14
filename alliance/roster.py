@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .core import Problem, allowed, digest, require
+from .history import freeze_due
 
 Label = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)
@@ -76,6 +77,7 @@ async def invited(tx, p, event):
 
 
 async def roster_action(tx, p, c):
+    await freeze_due(tx)
     if isinstance(c, Redeem):
         require(p["role"] in ("pending", "guest"))
         invite = await tx.one(
@@ -87,6 +89,13 @@ async def roster_action(tx, p, c):
             invite and not await invited(tx, p, invite["event"]),
             "Invitation unavailable",
             409,
+        )
+        # Keep the revision increasing so old RSVP buttons remain stale.
+        await tx.run(
+            """UPDATE rsvps SET answer='', arrival='', departure='', remark='',
+                     version=version+1 WHERE event=? AND player=?""",
+            invite["event"],
+            p["id"],
         )
         await tx.run("UPDATE invites SET player=? WHERE id=?", p["id"], invite["id"])
         await tx.run(
@@ -155,7 +164,7 @@ async def roster_action(tx, p, c):
                 "INSERT INTO invites(event,digest) VALUES(?,?)", c.event, digest(code)
             )
         ).lastrowid
-        result = {"code": code}
+        result = {"code": code, "invite": subject}
     elif isinstance(c, Revoke):
         require(
             (

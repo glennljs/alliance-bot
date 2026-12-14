@@ -3,16 +3,19 @@
 import asyncio
 import json
 import logging
+from datetime import datetime
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from . import assistant
+from . import conversation, hybrid
 from .attendance import Reply, apply, snapshot
 from .core import Problem, allowed, now, require
+from .history import local_time
+from .overview import turnout
 from .roster import Redeem
 
 
@@ -36,21 +39,70 @@ def extract(update: Update):
     )
 
 
+def initial_page(data, cfg):
+    today = datetime.now(cfg.zone).date().isoformat()
+    starts = [e["start"] for e in data["events"] if not e["cancelled"]]
+    return max(0, min(sum(start < today for start in starts), len(starts) - 1))
+
+
 def menu(data, page=0):
-    sessions = [e for e in data["events"] if not e["cancelled"]]
+    events = [e for e in data["events"] if not e["cancelled"]]
     rows = []
-    for e in sessions[page : page + 6]:
+    for e in events[page : page + 6]:
         rows.append(
             [(e["start"].replace("T", " ") + " · " + e["title"], f"show:{e['id']}")]
         )
     nav = []
     if page:
         nav.append(("Earlier", f"page:{max(0, page - 6)}"))
-    if len(sessions) > page + 6:
+    if len(events) > page + 6:
         nav.append(("Later", f"page:{page + 6}"))
     if nav:
         rows.append(nav)
-    return ("Choose a session." if rows else "No open sessions yet."), rows
+    return ("Choose an event." if rows else "No open events yet."), rows
+
+
+def attendance_summary(data, event):
+    prefix = event["start"].replace("T", " ")
+    if event["end"]:
+        prefix += " – " + event["end"].replace("T", " ")
+    prefix += " · " + event["title"]
+    if event["event_type"] != event["title"]:
+        prefix += " · " + event["event_type"]
+    prefix += "\n"
+    if data["role"] == "guest":
+        names = event["attendees"]
+        return prefix + f"{len(names)} attending\n" + ", ".join(names)
+    if event.get("history", {}).get("estimated"):
+        prefix += "Estimated historical roster\n"
+    totals = turnout(data, event)
+    names = sorted(totals.full + [name + " (0.5)" for name in totals.limited])
+    return prefix + totals.summary() + "\n" + ", ".join(names)
+
+
+def event_details(data, e):
+    r = next(
+        (
+            r
+            for r in data["replies"]
+            if r["event"] == e["id"] and r["player"] == data["me"]
+        ),
+        {},
+    )
+    prefix = f"vote:{e['id']}:{e['version']}:{r.get('version', 0)}:"
+    summary = attendance_summary(data, e)[:3300]
+    return (
+        summary
+        + f"\n{e['location']}\nYou: {r.get('answer') or 'Unanswered'} {r.get('arrival', '')} {r.get('departure', '')} {r.get('remark', '')}\nReplace your RSVP (remark visible to members), for example:\n/rsvp {e['id']}.{e['version']}.{r.get('version', 0)} 0.5 09:30 - Light drills",
+        [
+            [
+                ("Yes", prefix + "yes"),
+                ("0.5", prefix + "limited"),
+                ("No", prefix + "no"),
+                ("Clear", prefix),
+            ]
+        ],
+    )
 
 
 async def manual(tx, p, msg):
@@ -64,9 +116,6 @@ async def manual(tx, p, msg):
             if p["role"] == "pending"
             else "Access suspended."
         ), []
-    if text == "/cancel" and not msg["callback"]:
-        await assistant.withdraw(tx, p)
-        return "Pending changes discarded.", []
     if not msg["callback"] and text.startswith("/rsvp "):
         _, revision, answer, arrival, departure, *remark = text.split(maxsplit=5)
         eid, ev, rev = map(int, revision.split("."))
@@ -87,15 +136,8 @@ async def manual(tx, p, msg):
         return "Saved.", [[("Review", f"show:{eid}")]]
     if msg["callback"]:
         command, *args = text.split(":")
-        if command == "confirm":
-            return await assistant.confirm(tx, p, int(args[0]))
-        if command == "discard":
-            old = await assistant.pending(tx, p)
-            require(
-                old and old["id"] == int(args[0]), "Proposal no longer available.", 409
-            )
-            await assistant.withdraw(tx, p)
-            return "Discarded.", []
+        if command in ("confirm", "discard"):
+            return await conversation.decide(tx, p, text)
         if command == "vote":
             eid, ev, rev, answer = args
             data = await snapshot(tx, p)
@@ -128,58 +170,27 @@ async def manual(tx, p, msg):
             return "Saved.", [[("Review", f"show:{eid}")]]
         data = await snapshot(tx, p)
         if command == "page":
-            return menu(data, int(args[0]))
+            page = int(args[0])
+            return (*menu(data, page), dict(page=page))
         if command == "show":
             e = next((e for e in data["events"] if e["id"] == int(args[0])), None)
             require(e and not e["cancelled"])
-            r = next(
-                (
-                    r
-                    for r in data["replies"]
-                    if r["event"] == e["id"] and r["player"] == p["id"]
-                ),
-                {},
-            )
-            prefix = f"vote:{e['id']}:{e['version']}:{r.get('version', 0)}:"
-            summary = assistant.attendance(
-                data, e, assistant.Intent(operation="attendance")
-            )
             return (
-                summary
-                + f"\n{e['location']}\nYou: {r.get('answer') or 'Unanswered'} {r.get('arrival', '')} {r.get('departure', '')} {r.get('remark', '')}\nReplace your RSVP (remark visible to members), for example:\n/rsvp {e['id']}.{e['version']}.{r.get('version', 0)} 0.5 09:30 - Light drills",
-                [
-                    [
-                        ("Yes", prefix + "yes"),
-                        ("0.5", prefix + "limited"),
-                        ("No", prefix + "no"),
-                        ("Clear", prefix),
-                    ]
-                ],
+                *event_details(data, e),
+                dict(event=e["id"], version=e["version"]),
             )
         raise Problem("Unknown button")
     if text in ("/start", "/events"):
         data = await snapshot(tx, p)
-        from datetime import datetime
 
-        today = datetime.now(tx.cfg.zone).date().isoformat()
-        previous = sum(
-            e["start"] < today and not e["cancelled"] for e in data["events"]
-        )
-        total = sum(not e["cancelled"] for e in data["events"])
-        return menu(data, max(0, min(previous, total - 1)))
-    if (
-        not text
-        or text.startswith("/")
-        or not (tx.cfg.openrouter_api_key and tx.cfg.openrouter_model)
-    ):
-        return (
-            "Use /events for Yes, No or 0.5 (limited). Open Alliance for times and remarks. /cancel discards a proposal.",
-            [],
-        )
+        return (*menu(data, initial_page(data, tx.cfg)), dict(page=None))
+    return (
+        "Use /events for Yes, No or 0.5 (limited). Open Alliance for times and remarks.",
+        [],
+    )
 
 
 async def access_stamp(tx, tg):
-    # Drop delayed replies on an access change, especially revoked invitations.
     return await tx.one(
         """SELECT p.role,p.version,group_concat(i.id) AS invitations FROM players p
         LEFT JOIN invites i ON i.player=p.id AND i.revoked=0 WHERE p.tg=? GROUP BY p.id""",
@@ -187,10 +198,39 @@ async def access_stamp(tx, tg):
     )
 
 
+async def still_eligible(tx, tg, guard):
+    """Recheck recipients and event state immediately before delivery."""
+    row = await tx.one(
+        """SELECT e.start,r.answer FROM players p JOIN events e ON e.id=?
+        JOIN players a ON a.id=? AND a.role='admin'
+        LEFT JOIN rsvps r ON r.player=p.id AND r.event=e.id
+        WHERE p.tg=? AND e.version=? AND e.cancelled=0
+        AND (p.role IN ('member','admin') OR (p.role='guest' AND EXISTS
+          (SELECT 1 FROM invites WHERE player=p.id AND event=e.id AND revoked=0)))
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM memberships WHERE player=p.id AND group_id=?))""",
+        guard["event"],
+        guard["admin"],
+        tg,
+        guard["version"],
+        guard["group"],
+        guard["group"],
+    )
+    return bool(
+        row
+        and row["start"] > datetime.now(tx.cfg.zone).isoformat(timespec="minutes")
+        and (
+            not row["answer"]
+            if guard["remind"]
+            else row["answer"] in ("yes", "limited")
+        )
+    )
+
+
 async def finish(tx, job, msg, response):
-    text, buttons = response
+    text, buttons, *view = response
     body = dict(
         text=text[:4000],
+        view=view[0] if view else None,
         buttons=buttons,
         callback=msg["callback"],
         access=await access_stamp(tx, msg["tg"]),
@@ -201,7 +241,7 @@ async def finish(tx, job, msg, response):
     await tx.run("UPDATE updates SET payload=NULL WHERE id=?", job["id"])
 
 
-async def process_one(db, call=assistant.provider):
+async def process_one(db):
     async with db.transaction() as tx:
         await tx.run(
             "UPDATE proposals SET actions=NULL,status='expired' WHERE expires<=? AND status='pending'",
@@ -216,48 +256,125 @@ async def process_one(db, call=assistant.provider):
             return False
         msg = json.loads(job["payload"])
         p = await tx.identify(msg["tg"], msg["name"])
-        try:
-            async with tx.conn.begin_nested():
-                response = await manual(tx, p, msg)
-        except (
-            OverflowError,
-            ValueError,
-            IndexError,
-            ValidationError,
-            Problem,
-            IntegrityError,
-        ) as exc:
-            response = (
-                str(exc)
-                if isinstance(exc, Problem)
-                else "Unable to save. Reopen /events.",
-                [],
-            )
-        if response:
+        use_model = (
+            allowed(p, "reply")
+            and not msg["callback"]
+            and msg["text"].strip()
+            and not msg["text"].strip().startswith("/")
+        )
+        if not use_model:
+            try:
+                async with tx.conn.begin_nested():
+                    response = await manual(tx, p, msg)
+            except (
+                OverflowError,
+                ValueError,
+                IndexError,
+                ValidationError,
+                Problem,
+                IntegrityError,
+            ) as exc:
+                response = (
+                    str(exc)
+                    if isinstance(exc, Problem)
+                    else "Unable to save. Reopen /events.",
+                    [],
+                )
             await finish(tx, job, msg, response)
             return True
+
         data = await snapshot(tx, p)
-        recent = await tx.one(
-            "SELECT context FROM recent WHERE player=? AND expires>?", p["id"], now()
+        ctx = await conversation.begin_turn(tx, p, data)
+        local = local_time(tx)
+
+    # Release SQLite during network I/O. Competing workers can only finish once.
+    response = None
+    try:
+        async with asyncio.timeout(60):
+            response = await hybrid.turn(
+                data,
+                local,
+                msg["text"],
+                ctx["history"],
+                ctx["pending"],
+                lambda messages, options: hybrid.complete(db.cfg, messages, options),
+            )
+    except Problem as exc:
+        failure = str(exc)
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Hybrid request failed (%s)", type(exc).__name__
         )
-    result = await assistant.infer(
-        db.cfg,
-        data,
-        json.loads(recent["context"]) if recent else None,
-        msg["text"],
-        call,
-    )
+        failure = "I couldn’t complete that request. Nothing was saved. Try again or use /events."
     async with db.transaction() as tx:
         if not await tx.one(
             "SELECT id FROM updates WHERE id=? AND payload IS NOT NULL", job["id"]
         ):
             return True
-        p = await tx.identify(msg["tg"], msg["name"])
-        if not allowed(p, "reply") or data != await snapshot(tx, p):
-            response = ("Data changed. Please ask again.", [])
+        current = await tx.one("SELECT * FROM players WHERE tg=?", msg["tg"])
+        reply = ("Data or access changed. Please ask again.", [])
+        if current and allowed(current, "reply"):
+            fresh = await snapshot(tx, current)
+            if ctx == await conversation.state(tx, current, fresh):
+                if response is None:
+                    reply = (failure, [])
+                else:
+                    reply = await conversation.remember(
+                        tx, current, ctx, msg["text"], response
+                    )
+        await finish(tx, job, msg, reply)
+    return True
+
+
+async def refresh_view(tx, tg, body):
+    """Refresh read-only replies on every attempt. Never replay a mutation."""
+    view = body.get("view")
+    if "view" not in body and body["buttons"] and "notice" not in body:
+        # Before view metadata, event details carried the revision in the vote button.
+        first = body["buttons"][0][0][1]
+        if first.startswith("vote:"):
+            _, event, version, *_ = first.split(":")
+            view = dict(event=int(event), version=int(version))
+        elif first.startswith("show:") and body["text"] in (
+            "Choose a session.",
+            "Choose an event.",
+        ):
+            view = dict(page=None)
+    if not view:
+        return True
+    player = await tx.one("SELECT * FROM players WHERE tg=?", tg)
+    if not player or not allowed(player, "reply"):
+        return False
+    data = await snapshot(tx, player)
+    if "hybrid" in view:
+        if view["expires"] <= now():
+            return False
+        if conversation.fingerprint(data) != view["hybrid"]:
+            body.update(text="Team data changed. Please ask again.", buttons=[])
+        elif (
+            view.get("token")
+            and (await conversation.state(tx, player, data)).get("token")
+            != view["token"]
+        ):
+            return False
+        return True
+    if "page" in view:
+        page = view["page"]
+        if page is None or page >= sum(not e["cancelled"] for e in data["events"]):
+            page = initial_page(data, tx.cfg)
+        text, buttons = menu(data, page)
+    else:
+        event = next((e for e in data["events"] if e["id"] == view["event"]), None)
+        if not event:
+            return False
+        if event["cancelled"]:
+            text = f"{event['title']} on {event['start'].replace('T', ' ')} has been cancelled. Use /events for other events."
+            buttons = []
         else:
-            response = await assistant.handle_result(tx, p, data, result)
-        await finish(tx, job, msg, response)
+            text, buttons = event_details(data, event)
+            if event["version"] != view["version"]:
+                text = "Updated event details\n" + text
+    body.update(text=text[:4000], buttons=buttons)
     return True
 
 
@@ -269,31 +386,25 @@ async def deliver_one(db, bot: Bot):
         if not job:
             return False
         body = json.loads(job["body"])
-        if body.get("access") != await access_stamp(tx, job["tg"]):
+        if (
+            body.get("access") != await access_stamp(tx, job["tg"])
+            or (
+                "notice" in body
+                and not await still_eligible(tx, job["tg"], body["notice"])
+            )
+            or not await refresh_view(tx, job["tg"], body)
+        ):
             await tx.run("DELETE FROM deliveries WHERE id=?", job["id"])
             return True
         rows = [
             [InlineKeyboardButton(text=t, callback_data=v) for t, v in row]
             for row in body["buttons"]
         ]
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="Open Alliance",
-                    web_app=WebAppInfo(url=db.cfg.public_base_url + "/app/"),
-                )
-            ]
-        )
-    if body["callback"]:
-        try:
-            await bot.answer_callback_query(body["callback"])
-        except TelegramAPIError:
-            pass
     try:
         await bot.send_message(
             job["tg"],
             body["text"],
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None,
         )
     except TelegramAPIError as exc:
         async with db.transaction() as tx:
@@ -307,6 +418,11 @@ async def deliver_one(db, bot: Bot):
         logging.getLogger(__name__).warning("Telegram delivery exhausted retries")
     async with db.transaction() as tx:
         await tx.run("DELETE FROM deliveries WHERE id=?", job["id"])
+    if body["callback"]:
+        try:
+            await bot.answer_callback_query(body["callback"])
+        except TelegramAPIError:
+            pass
     return True
 
 

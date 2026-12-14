@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from .history import freeze_due
+
 
 class Storage(BaseSettings):
     model_config = SettingsConfigDict(
@@ -37,12 +39,12 @@ class Storage(BaseSettings):
 
 
 class Settings(Storage):
+    openrouter_api_key: str = Field(default="", repr=False)
+    openrouter_model: str = "openai/gpt-6-luna"
     telegram_bot_token: str = Field(pattern=r"^[0-9]+:[\w-]+$", repr=False)
     telegram_webhook_secret: str = Field(pattern=r"^[a-zA-Z0-9_-]{24,256}$", repr=False)
     owner_telegram_id: int = Field(gt=0, lt=2**53)
     public_base_url: str = Field(pattern=r"^https://[A-Za-z0-9.-]+(:\d+)?$")
-    openrouter_api_key: str = Field(default="", repr=False)
-    openrouter_model: str = ""
 
 
 class Problem(Exception):
@@ -123,6 +125,8 @@ class Tx:
 
     async def identify(self, tg, name):
         role = "admin" if tg == self.cfg.owner_telegram_id else "pending"
+        if role == "admin":
+            await freeze_due(self)
         await self.run(
             "INSERT OR IGNORE INTO players(tg,name,role) VALUES(?,?,?)", tg, name, role
         )

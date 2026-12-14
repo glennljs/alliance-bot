@@ -17,7 +17,7 @@ import {
   initials,
 } from "./core";
 import { Matrix } from "./Matrix";
-import { Sessions, Detail, Editor, RSVP } from "./Sessions";
+import { Events, Detail, Editor, RSVP } from "./Events";
 import { Roster, Groups, PlayerForm } from "./Roster";
 import "./style.css";
 
@@ -86,7 +86,7 @@ function Join({ refresh }: { refresh: () => void }) {
         Invitation code
         <input name="code" required />
       </label>
-      <button>Join session</button>
+      <button>Join event</button>
       {error}
     </form>
   );
@@ -102,36 +102,51 @@ function Team({
 }) {
   const [page, change] = useState(() => lastPage(d));
   const [panel, set] = useState<Panel | undefined>(() => {
-    const session = d.events.find(
+    const event = d.events.find(
       (e) => e.id === Number(new URLSearchParams(location.search).get("event")),
     );
-    return session ? { type: "detail", session } : undefined;
+    return event ? { type: "detail", event } : undefined;
   });
   const [error, warn] = useState(""),
-    [code, show] = useState(""),
+    [issued, show] = useState<{ code: string; invite: number }>(),
     [busy, wait] = useState(false);
+  const generation = useRef(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const admin = d.role === "admin",
     guest = d.role === "guest";
   const tabs = [
     { name: "Matrix", Icon: Grid2X2 },
-    { name: "Sessions", Icon: CalendarDays },
+    { name: "Events", Icon: CalendarDays },
     ...(admin ? [{ name: "Roster", Icon: UsersRound }] : []),
   ];
+  // A delayed response belongs to its invitation, even after switching dialogs.
+  const code =
+    issued &&
+    admin &&
+    panel?.type === "detail" &&
+    d.invites.some(
+      (i) =>
+        i.id === issued.invite &&
+        i.event === panel.event?.id &&
+        i.player === null,
+    )
+      ? issued.code
+      : "";
   function open(p?: Panel) {
+    generation.current++;
     warn("");
-    show("");
+    if (code || !admin) show(undefined);
     set(p);
   }
-  const event = d.events.find((e) => e.id === panel?.session?.id);
+  const event = d.events.find((e) => e.id === panel?.event?.id);
   useEffect(() => {
     if (
-      (panel?.session && !event) ||
+      (panel?.event && !event) ||
       (!admin && ["groups", "player", "event"].includes(panel?.type || ""))
     )
       open();
-    if ((!admin && page === "Roster") || (guest && page !== "Sessions"))
-      change("Sessions");
+    if ((!admin && page === "Roster") || (guest && page !== "Events"))
+      change("Events");
   }, [d]);
   useEffect(() => {
     const back = () => open();
@@ -144,19 +159,23 @@ function Team({
       tg?.BackButton.offClick(back);
       tg?.BackButton.hide();
     };
-  }, [panel]);
+  }, [panel, code]);
   async function save(action: object) {
     if (busy) return;
+    const origin = generation.current;
     wait(true);
     warn("");
     try {
       const result = await send(action);
       await refresh();
-      if (result.code) show(result.code);
-      else if (panel?.type !== "detail") open();
+      if (result.code) show(result);
+      else if (origin === generation.current && panel?.type !== "detail")
+        open();
     } catch (e) {
+      if (origin !== generation.current) return;
       if (e instanceof Failure && [401, 403, 409].includes(e.status)) {
         await refresh();
+        if (origin !== generation.current) return;
         open();
       }
       warn(e instanceof Error ? e.message : "Save failed. Please refresh.");
@@ -203,16 +222,12 @@ function Team({
       <main>
         <div className="heading">
           <h1>
-            {guest
-              ? "Invited sessions"
-              : page === "Matrix"
-                ? "Attendance"
-                : page}
+            {guest ? "Invited events" : page === "Matrix" ? "Attendance" : page}
           </h1>
           {admin && page === "Matrix" && (
             <button className="primary" onClick={() => open({ type: "event" })}>
               <Plus size={18} />
-              New session
+              New event
             </button>
           )}
         </div>
@@ -220,7 +235,7 @@ function Team({
         {!panel && alert}
         {guest && (
           <details>
-            <summary>Join another session</summary>
+            <summary>Join another event</summary>
             <Join refresh={refresh} />
           </details>
         )}
@@ -229,7 +244,7 @@ function Team({
         ) : page === "Roster" && admin ? (
           <Roster {...props} />
         ) : (
-          <Sessions {...props} />
+          <Events {...props} />
         )}
       </main>
       {panel && (
@@ -240,13 +255,13 @@ function Team({
           {alert}
           <fieldset disabled={busy}>
             {panel.type === "detail" && event && (
-              <Detail {...props} session={event} save={save} code={code} />
+              <Detail {...props} event={event} save={save} code={code} />
             )}
-            {panel.type === "reply" && panel.session && event && (
-              <RSVP session={panel.session} reply={panel.reply} save={save} />
+            {panel.type === "reply" && panel.event && event && (
+              <RSVP event={panel.event} reply={panel.reply} save={save} />
             )}
             {panel.type === "event" && admin && (
-              <Editor session={panel.session} zone={d.timezone} save={save} />
+              <Editor event={panel.event} zone={d.timezone} save={save} />
             )}
             {panel.type === "player" && admin && (
               <PlayerForm data={d} player={panel.player!} save={save} />

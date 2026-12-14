@@ -9,7 +9,21 @@ export type Player = {
   events: number[];
   version: number;
 };
-export type Session = {
+export type Participant = Omit<Player, "telegram_id" | "version" | "events">;
+export const eventTypes = [
+  "Training",
+  "Scrim",
+  "Tournament",
+  "Cohesion",
+] as const;
+export type TeamEvent = {
+  event_type: (typeof eventTypes)[number];
+  end: string | null;
+  history?: {
+    players: Participant[];
+    groups: State["groups"];
+    estimated: boolean;
+  };
   id: number;
   title: string;
   location: string;
@@ -34,7 +48,7 @@ export type State = {
   owner: boolean;
   timezone: string;
   players: Player[];
-  events: Session[];
+  events: TeamEvent[];
   replies: Reply[];
   groups: { id: number; name: string }[];
   invites: { id: number; event: number; player: number | null }[];
@@ -42,7 +56,7 @@ export type State = {
 export type Save = (action: object) => Promise<void>;
 export type Panel = {
   type: "detail" | "event" | "reply" | "groups" | "player";
-  session?: Session;
+  event?: TeamEvent;
   player?: Player;
   reply?: Reply;
 };
@@ -54,15 +68,31 @@ export const labels: Record<string, string> = {
   no: "No",
   "": "Unanswered",
 };
-export const eligible = (p: Player, e: Session) =>
+const eligible = (p: Player, e: TeamEvent) =>
   p.role === "guest"
     ? p.events.includes(e.id)
     : ["admin", "member"].includes(p.role);
+export function participants(d: State, e: TeamEvent): Participant[] {
+  return e.history?.players ?? d.players.filter((p) => eligible(p, e));
+}
+export function eventTime(e: TeamEvent) {
+  const start = date(e) + " " + e.start.slice(0, 4) + " · " + e.start.slice(-5);
+  if (!e.end) return start;
+  const end =
+    e.start.slice(0, 10) === e.end.slice(0, 10)
+      ? e.end.slice(-5)
+      : date({ ...e, start: e.end }) +
+        " " +
+        e.end.slice(0, 4) +
+        " · " +
+        e.end.slice(-5);
+  return start + " – " + end;
+}
 export function lookup(d: State) {
   const rows = new Map(d.replies.map((r) => [r.event + "-" + r.player, r]));
-  return (e: Session, id = d.me) => rows.get(e.id + "-" + id);
+  return (e: TeamEvent, id = d.me) => rows.get(e.id + "-" + id);
 }
-export const date = (e: Session) =>
+export const date = (e: TeamEvent) =>
   new Date(e.start).toLocaleDateString("en-GB", {
     weekday: "short",
     day: "numeric",
@@ -131,14 +161,17 @@ export async function load(): Promise<State> {
     token = (await request("session", { initData: tg.initData })).token;
   return request("state");
 }
-export function send(action: object): Promise<{ code?: string }> {
+export function send(
+  action: object,
+): Promise<{ code: string; invite: number } | { code?: never }> {
   return request("actions", action);
 }
 export function lastPage(data: State) {
   const params = new URLSearchParams(location.search);
   const page = params.get("page") || localStorage.getItem("page" + data.me);
-  if (data.role === "guest") return "Sessions";
-  return page === "Sessions" || (page === "Roster" && data.role === "admin")
+  if (data.role === "guest") return "Events";
+  if (page === "Sessions") return "Events";
+  return page === "Events" || (page === "Roster" && data.role === "admin")
     ? page
     : "Matrix";
 }

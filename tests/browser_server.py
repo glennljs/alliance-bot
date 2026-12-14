@@ -21,8 +21,6 @@ with tempfile.TemporaryDirectory() as folder, socket.socket() as sock:
         telegram_webhook_secret="x" * 32,
         owner_telegram_id=11,
         public_base_url="https://example.invalid",
-        openrouter_api_key="",
-        openrouter_model="",
     )
     seed(cfg)
     sock.bind(("127.0.0.1", 0))

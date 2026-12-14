@@ -1,4 +1,4 @@
-"""Development operations. No bot or provider contact except explicit live commands."""
+"""Development operations. No bot contact except explicit live commands."""
 
 import argparse
 import asyncio
@@ -13,7 +13,6 @@ from aiogram.types import MenuButtonWebApp, WebAppInfo
 from cryptography.fernet import Fernet
 from sqlalchemy.engine import make_url
 
-from .assistant import infer
 from .core import Settings, Storage
 
 
@@ -50,12 +49,13 @@ def seed(cfg):
                 day=day, hour=9 if j % 2 else 19
             )
             db.execute(
-                "INSERT INTO events VALUES(?,?,?,?,0,1)",
+                "INSERT INTO events(id,title,start,location,cancelled,version,event_type) VALUES(?,?,?,?,0,1,?)",
                 (
                     j,
                     "Training" if j % 3 else "Scrimmage",
                     start.strftime("%Y-%m-%dT%H:%M"),
                     "North field" if j % 2 else "South field",
+                    "Training" if j % 3 else "Scrim",
                 ),
             )
             for i in range(1, 81):
@@ -78,7 +78,7 @@ def seed(cfg):
                         else "",
                     ),
                 )
-    print("Seeded 80 synthetic players, 50 active, and 12 sessions.")
+    print("Seeded 80 synthetic players, 50 active, and 12 events.")
 
 
 def write_new(dest, content):
@@ -148,41 +148,10 @@ async def telegram(action):
         )
 
 
-async def smoke():
-    cfg = Settings()
-    if not cfg.openrouter_api_key or not cfg.openrouter_model:
-        raise SystemExit("Configure OpenRouter first")
-    intent, cost, ms = await infer(
-        cfg,
-        {
-            "role": "member",
-            "events": [
-                {
-                    "id": 1,
-                    "title": "Synthetic practice",
-                    "start": "2030-01-12T09:00",
-                    "cancelled": 0,
-                }
-            ],
-        },
-        None,
-        "I am 0.5 for practice on 12 January 2030",
-    )
-    if (
-        not intent
-        or intent.operation != "reply"
-        or len(intent.selections) != 1
-        or intent.selections[0].event != 1
-        or intent.selections[0].answer != "limited"
-    ):
-        raise SystemExit("Unexpected provider response")
-    print("Limited proposal received.", ms, "ms, cost", cost)
-
-
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ["seed", "setup", "remove", "smoke"]:
+    for action in ["seed", "setup", "remove"]:
         sub.add_parser(action)
     for action in ["key", "backup", "restore"]:
         cmd = sub.add_parser(action)
@@ -201,8 +170,6 @@ def main():
             backup(Storage(), args.archive, args.key)
         case "restore":
             restore(args.archive, args.dest, args.key)
-        case "smoke":
-            asyncio.run(smoke())
         case _:
             asyncio.run(telegram(args.action))
 

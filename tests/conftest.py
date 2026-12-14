@@ -23,8 +23,6 @@ def cfg(tmp_path, monkeypatch):
         telegram_webhook_secret="x" * 32,
         owner_telegram_id=11,
         public_base_url="https://example.invalid",
-        openrouter_api_key="fake",
-        openrouter_model="fake",
     )
 
 

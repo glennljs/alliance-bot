@@ -62,6 +62,8 @@ try {
       ),
     );
     const grid = page.locator(".gridwrap");
+    const ownHeader = grid.locator(".mine th");
+    assert.match(await ownHeader.innerText(), /^Test\s+Your RSVP$/);
     const corner = page.locator("thead th").first();
     const before = await corner.boundingBox();
     await grid.evaluate((el) => el.scrollTo(300, 500));
@@ -71,6 +73,9 @@ try {
       Math.abs(before.x - after.x) < 2 && Math.abs(before.y - after.y) < 2,
     );
     await grid.evaluate((el) => el.scrollTo(0, 0));
+    await page.getByLabel("Next month").click();
+    assert.equal(await page.getByLabel("Roster status").inputValue(), "0");
+    await page.getByLabel("Roster status").selectOption("1");
     await page.getByLabel("Filter group").selectOption("1");
     assert(await corner.innerText().then((s) => s.includes("16")));
     await page.getByLabel("Filter group").selectOption("0");
@@ -89,10 +94,74 @@ try {
     await page.locator(".date").first().click();
     await page.getByRole("dialog").getByText("Attending · 49").waitFor();
     await page.getByLabel("Close", { exact: true }).click();
-    await page.getByRole("button", { name: "Sessions", exact: true }).click();
+    await page.getByRole("button", { name: "Events", exact: true }).click();
     await page.reload();
-    await page.getByRole("heading", { name: "Sessions" }).waitFor();
+    await page.getByRole("heading", { name: "Events" }).waitFor();
     await page.getByRole("button", { name: "Matrix", exact: true }).click();
+    if (width === 1440) {
+      await page.getByLabel("Next month").click();
+      // Hold the invitation request while the admin switches to a different event.
+      const gate = Promise.withResolvers();
+      await page.route(
+        "**/api/actions",
+        async (route) => {
+          await gate.promise;
+          await route.continue();
+        },
+        { times: 1 },
+      );
+      const openInvites = async (index) => {
+        await page.locator(".date").nth(index).click();
+        await page.getByText("Guest invitations").click();
+      };
+      const close = () => page.getByLabel("Close", { exact: true }).click();
+      await openInvites(0);
+      await page.getByText("Create single-use code").click();
+      await close();
+      await openInvites(1);
+      gate.resolve();
+      await page.locator("dialog fieldset:enabled").waitFor();
+      assert.equal(await page.locator("dialog code").count(), 0);
+      await close();
+      await openInvites(0);
+      await page.locator("dialog code").waitFor();
+      assert.equal(await page.locator("dialog details .line").count(), 1);
+      await close();
+
+      // A refresh after another admin deletes the current filter must show all groups.
+      await page.getByLabel("Filter group").selectOption("1");
+      await page.route("**/api/state", async (route) => {
+        const response = await route.fetch();
+        const data = await response.json();
+        data.groups = data.groups.filter((g) => g.id !== 1);
+        for (const p of data.players)
+          p.groups = p.groups.filter((id) => id !== 1);
+        await route.fulfill({ response, json: data });
+      });
+      await page.locator(".mine button").first().click();
+      await page.getByText("Save RSVP").click();
+      await page.locator("dialog").waitFor({ state: "hidden" });
+      assert.equal(await page.getByLabel("Filter group").inputValue(), "0");
+      assert.equal(
+        await page.locator(".totals strong").first().textContent(),
+        "49",
+      );
+    }
+    if (width === 1440) {
+      await page.getByText("New event").click();
+      await page.getByLabel("Event type").selectOption("Tournament");
+      await page.getByLabel("Title").fill("Autumn Cup");
+      await page.getByLabel("Start ·").fill("2040-10-20T09:00");
+      await page.getByLabel("End ·").fill("2040-10-21T18:00");
+      await page.getByLabel("Location").fill("North Field");
+      await page.getByText("Save event").click();
+      await page.locator("dialog").waitFor({ state: "hidden" });
+      await page.getByRole("button", { name: "Events", exact: true }).click();
+      await page.getByText("Autumn Cup").click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByText("Tournament").waitFor();
+      await dialog.getByText(/20 Oct 2040.*21 Oct 2040/).waitFor();
+    }
     assert.deepEqual(errors, []);
     await page.close();
   }
