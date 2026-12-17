@@ -40,8 +40,8 @@ def seed(cfg):
                 names[(i - 1) % 20] + " " + ["Tan", "Lee", "Koh", "Lim"][(i - 1) // 20]
             )
             db.execute(
-                "INSERT INTO players VALUES(?,?,?,'member',?,?,1)",
-                (i, -i, name, int(i <= 50), "Women" if i % 2 else "Men"),
+                "INSERT INTO players(id,tg,name,role,active,gender,version) VALUES(?,?,?,'member',?,?,1)",
+                (i, -i, name, int(i <= 50), "Female" if i % 2 else "Male"),
             )
             db.execute("INSERT INTO memberships VALUES(?,?)", (i, 1 + i % 3))
         for j, day in enumerate([1, 4, 10, 17, 20, 26, 2, 9, 13, 18, 24, 27], 1):

@@ -32,7 +32,7 @@ def create_app(cfg=None, workers=True):
         if workers:
             bot = Bot(db.cfg.telegram_bot_token)
             tasks = [
-                asyncio.create_task(worker(process_one, db)),
+                asyncio.create_task(worker(process_one, db, bot)),
                 asyncio.create_task(worker(deliver_one, db, bot)),
             ]
         try:
@@ -77,7 +77,7 @@ def create_app(cfg=None, workers=True):
             )
         )
         update = Update.model_validate(await body(request))
-        msg = extract(update)
+        msg = extract(update, int(db.cfg.telegram_bot_token.split(":", 1)[0]))
         async with db.transaction() as tx:
             await tx.run(
                 "INSERT OR IGNORE INTO updates(id,payload) VALUES(?,?)",

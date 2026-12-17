@@ -5,9 +5,10 @@ from typing import Literal
 
 from pydantic import Field
 
-from .attendance import Event, Reply
+from .attendance import Event, EventDescription, Reply
 from .core import allowed, require
 from .overview import attendance_rows
+from .player_profile import name_key
 from .roster import Command, Group, Invite, Label, Revoke, SavePlayer
 
 
@@ -27,6 +28,7 @@ class Create(Command):
     title: Label | None = None
     event_type: Literal["Training", "Scrim", "Tournament", "Cohesion"] = "Training"
     end: str | None = None
+    description: EventDescription | None = None
 
 
 class Rename(Command):
@@ -40,6 +42,7 @@ class Edit(Command):
     start: str | None = None
     end: str | None = None
     event_type: Literal["Training", "Scrim", "Tournament", "Cohesion"] | None = None
+    description: EventDescription | None = None
 
 
 class Status(Command):
@@ -92,12 +95,44 @@ def entry(events, index):
 
 
 def label(e):
-    return f"{e['start'].replace('T', ' ')} · {e['title']} · {e['location']}"
+    return f"{event_name(e)} · {e['location']}"
+
+
+def clock_time(value):
+    hour, minute = map(int, value.split(":"))
+    minutes = f":{minute:02d}" if minute else ""
+    return f"{hour % 12 or 12}{minutes}{'am' if hour < 12 else 'pm'}"
+
+
+def when(value, *, include_year=False):
+    date = datetime.fromisoformat(value)
+    year = f" {date.year}" if include_year else ""
+    return f"{date:%A} {date.day} {date:%b}{year} {clock_time(value[11:16])}"
+
+
+def event_name(event):
+    return f"{event['title']} on {when(event['start'])}"
+
+
+RSVP_LABELS = {"yes": "Yes", "no": "No", "limited": "Limited (0.5)", "": "Unanswered"}
+CONFIRM_HINT = "Tap Confirm to go ahead."
+DISCARDED = "I’ve discarded that draft. You can start a new one whenever you’re ready."
 
 
 def unique(rows, name, *, kind="full"):
-    matches = [p for p in rows if name and p["name"].casefold() == name.casefold()]
-    require(len(matches) == 1, f"Please specify a unique {kind} name.")
+    key = name_key(name) if name else ""
+    matches = [
+        p
+        for p in rows
+        if key
+        and key in {name_key(value) for value in [p["name"], *p.get("aliases", [])]}
+    ]
+    require(
+        len(matches) == 1,
+        "Which group do you mean? Please send its name as it appears in Alliance."
+        if kind == "group"
+        else "Who do you mean? Please send the full name as it appears on the roster.",
+    )
     return matches[0]
 
 
@@ -141,6 +176,12 @@ def vote(data, e, item, prior):
         k: base.get(k) or "" if getattr(item, k) is None else getattr(item, k)
         for k in ("arrival", "departure", "remark")
     }
+    if answer == "limited" and (item.answer == "limited" or item.remark is not None):
+        require(
+            fields["remark"].strip()
+            and (item.remark is not None or base.get("answer") == "limited"),
+            "Limited (0.5) needs a remark. Send your RSVP again with the remark you’d like to share.",
+        )
     if item.minutes_late is not None:
         require(item.arrival is None, "Specify an arrival or a delay.")
         start = datetime.fromisoformat(e["start"])
@@ -172,27 +213,41 @@ def vote(data, e, item, prior):
             not e["end"] or not cmd.arrival or cmd.arrival < e["end"][11:],
             "Arrival must be before the end.",
         )
-    changes = differences(
-        old,
-        cmd.model_dump(),
-        {
-            "answer": "RSVP",
-            "arrival": "Arrival",
-            "departure": "Departure",
-            "remark": "Remark",
-        },
-    )
+    change = cmd.model_dump()
+    changes = rsvp_changes(old, change)
     if not changes:
-        changes = [f"RSVP already {answer or 'unanswered'} · no change"]
-    return cmd.model_dump(), label(e) + "\n" + "\n".join(changes)
+        changes = [
+            f"Your RSVP is already set to {RSVP_LABELS[answer]}."
+            if answer
+            else "Your RSVP is already clear."
+        ]
+    return change, label(e) + "\n" + "\n".join(changes)
 
 
-def differences(before, after, labels):
-    return [
-        f"{label} · {before.get(key) or 'unset'} → {after.get(key) or 'unset'}"
-        for key, label in labels.items()
-        if (before.get(key) or "") != (after.get(key) or "")
-    ]
+def rsvp_changes(before, after):
+    changes = differences(
+        before,
+        dict(after, remark=after["remark"].strip()),
+        {"arrival": "Arrival", "departure": "Departure", "remark": "Remark"},
+        {"arrival": clock_time, "departure": clock_time},
+    )
+    previous = before.get("answer") or ""
+    answer = after["answer"]
+    if previous != answer:
+        changes.insert(0, f"RSVP · {RSVP_LABELS[previous]} → {RSVP_LABELS[answer]}")
+    return changes
+
+
+def differences(before, after, labels, formatters=None):
+    lines = []
+    for key, label in labels.items():
+        old, new = before.get(key) or "", after.get(key) or ""
+        if old != new:
+            formatter = formatters.get(key) if formatters else None
+            old = formatter(old) if formatter and old else old
+            new = formatter(new) if formatter and new else new
+            lines.append(f"{label} · {old or 'unset'} → {new or 'unset'}")
+    return lines
 
 
 EVENT_FIELDS = {
@@ -201,6 +256,7 @@ EVENT_FIELDS = {
     "start": "Start",
     "end": "End",
     "location": "Venue",
+    "description": "Description",
 }
 
 
@@ -219,9 +275,11 @@ def edit(events, item, local):
             )
             return dict(
                 kind=item.action, event=original["id"], version=original["version"]
-            ), f"{item.action.capitalize()} · {label(original)}"
+            ), f"I can {item.action} {label(original)}."
         require(not original["cancelled"], "That event is cancelled.")
-        base = {k: original[k] for k in ("id", "version", *EVENT_FIELDS)}
+        base = {
+            k: original[k] for k in ("id", "version", *EVENT_FIELDS) if k in original
+        }
         changes = item.model_dump(exclude={"entry"}, exclude_none=True)
         if "start" in changes and base["end"] and "end" not in changes:
             duration = datetime.fromisoformat(base["end"]) - datetime.fromisoformat(
@@ -238,12 +296,24 @@ def edit(events, item, local):
         "That time is already reserved.",
     )
     if original is None:
-        return cmd.model_dump(), f"Create · {label(base)} ({cmd.event_type})" + (
-            f" until {cmd.end}" if cmd.end else ""
-        )
-    lines = differences(original, cmd.model_dump(), EVENT_FIELDS)
+        lines = [f"Add {label(base)} ({cmd.event_type})"]
+        if cmd.end:
+            lines.append(f"Ends {when(cmd.end)}")
+        if cmd.description:
+            lines.append(f"Description · {cmd.description}")
+        return cmd.model_dump(), "\n".join(lines)
+    updated = cmd.model_dump()
+    before, after = dict(original), dict(updated)
+    for key in ("start", "end"):
+        old, new = original[key], updated[key]
+        include_year = bool(old and new and old[:4] != new[:4])
+        if old:
+            before[key] = when(old, include_year=include_year)
+        if new:
+            after[key] = when(new, include_year=include_year)
+    lines = differences(before, after, EVENT_FIELDS)
     require(lines, "Those event details are already up to date.")
-    return cmd.model_dump(), "Update · " + label(original) + "\n" + "\n".join(lines)
+    return updated, "Update " + label(original) + "\n" + "\n".join(lines)
 
 
 def player_command(person, role, groups):
@@ -254,6 +324,23 @@ def player_command(person, role, groups):
         active=bool(person["active"]),
         **{k: person[k] for k in ("id", "name", "gender", "version")},
     ).model_dump()
+
+
+def membership_scope(data, player_ids, group_id):
+    players = {player["id"]: player for player in data["players"]}
+    group = next((g for g in data["groups"] if g["id"] == group_id), None)
+    return dict(
+        group=group,
+        players=[
+            dict(
+                id=pid,
+                version=players[pid]["version"],
+                groups=sorted(players[pid]["groups"]),
+            )
+            for pid in sorted(player_ids)
+            if pid in players
+        ],
+    )
 
 
 def membership_changes(data, items):
@@ -287,14 +374,17 @@ def membership_changes(data, items):
         actions.append(player_command(person, person["role"], groups))
     require(actions, "All requested memberships are already up to date.")
     count = len(actions)
-    lines = [
-        f"{'Add' if add else 'Remove'} {count} {'player' if count == 1 else 'players'} {'to' if add else 'from'} {group['name']}"
-    ]
-    lines.extend("• " + action["name"] for action in actions)
+    verb, direction = ("add", "to") if add else ("remove", "from")
+    if count == 1:
+        lines = [f"I can {verb} {actions[0]['name']} {direction} {group['name']}."]
+    else:
+        lines = [f"I can {verb} {count} players {direction} {group['name']}."]
+        lines.extend("• " + action["name"] for action in actions)
     if unchanged:
-        lines.append("Already up to date · " + ", ".join(unchanged))
-    lines.append("Other group memberships stay unchanged.")
-    return actions, lines
+        lines.append("Already up to date: " + ", ".join(unchanged))
+    return reviewed(actions, ["\n".join(lines)]) | {
+        "membership": membership_scope(data, seen, group["id"])
+    }
 
 
 def team(data, events, item, local):
@@ -309,15 +399,16 @@ def team(data, events, item, local):
         )
         return Group(
             kind="group", name=item.group
-        ).model_dump(), f"Create group · {item.group}"
+        ).model_dump(), f"I can create a group called {item.group}."
     if action == "approve":
         person = unique(data["players"], item.person)
         require(
-            person["role"] == "pending", "Only pending registrations can be approved."
+            person.get("registration_status") == "submitted",
+            "This player needs to submit a registration in chat first.",
         )
         return player_command(
             person, "member", person["groups"]
-        ), f"Approve {person['name']} as member"
+        ), f"I can approve {person['name']} as a team member."
     e = entry(events, item.entry)
     require(
         not e["cancelled"] and e["start"] > local, "Select an upcoming active event."
@@ -325,7 +416,7 @@ def team(data, events, item, local):
     if action == "invite":
         return Invite(
             kind="invite", event=e["id"], version=e["version"]
-        ).model_dump(), "Create guest invitation · " + label(e)
+        ).model_dump(), "I can create a guest invitation for " + label(e) + "."
     if action == "revoke_guest":
         person = unique(data["players"], item.person)
         invites = [
@@ -336,7 +427,7 @@ def team(data, events, item, local):
         require(len(invites) == 1, "No matching invitation.")
         return Revoke(
             kind="revoke", id=invites[0]["id"]
-        ).model_dump(), f"Revoke {person['name']} · {label(e)}"
+        ).model_dump(), f"I can revoke {person['name']}’s invitation to {label(e)}."
     require(isinstance(item, Notice))
     require(
         (item.audience == "group") == bool(item.group),
@@ -344,8 +435,7 @@ def team(data, events, item, local):
     )
     group = unique(data["groups"], item.group, kind="group") if item.group else None
     gid = group["id"] if group else None
-    audience = "Group · " + group["name"] if group else "Everyone"
-    audience += " · unanswered only" if action == "remind" else " · attending only"
+    audience = group["name"] if group else "Everyone"
     if item.send_at:
         datetime.strptime(item.send_at, "%Y-%m-%dT%H:%M")
         require(
@@ -361,9 +451,17 @@ def team(data, events, item, local):
             else r.get("answer") in ("yes", "limited")
         )
     ]
-    require(targets, "No matching recipients.")
+    require(
+        targets,
+        "Nobody in that audience needs this message. Try another group or event.",
+    )
+    description = "an RSVP reminder" if action == "remind" else "an event update"
+    recipients = "awaiting an RSVP" if action == "remind" else "attending"
+    send_time = when(item.send_at) if item.send_at else "after you confirm"
+    people = "person" if len(targets) == 1 else "people"
     line = (
-        f"{action.capitalize()} · {audience}\n{label(e)} · {item.send_at or 'now'}\nSend to {len(targets)} · "
+        f"I can send {description} for {label(e)}.\n"
+        f"Send {send_time} to {len(targets)} {people} ({audience}, {recipients}): "
         + ", ".join(p["name"] for p in targets)
     )
     return dict(
@@ -377,8 +475,11 @@ def team(data, events, item, local):
 
 
 def reviewed(actions, lines):
-    preview = "Review before saving\n" + "\n".join(lines)
-    require(len(preview) <= 3300, "Split this into smaller changes.")
+    preview = "\n\n".join([*lines, CONFIRM_HINT])
+    require(
+        len(preview) <= 3300,
+        "That’s a lot to review in one message. Could you split it into smaller batches?",
+    )
     return dict(actions=actions, preview=preview)
 
 
@@ -394,7 +495,7 @@ def build(data, local, tool, items, previous=None):
         model = Notice if tool == "draft_notice" else Team
         changes = [model.model_validate(raw) for raw in items]
         if changes[0].action in ("add_to_group", "remove_from_group"):
-            return reviewed(*membership_changes(data, changes))
+            return membership_changes(data, changes)
         require(
             len(changes) == 1,
             "Only group membership changes can include multiple players. Request other team actions separately.",

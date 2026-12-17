@@ -88,6 +88,7 @@ export function PlayerForm({
   player: Player;
   save: Save;
 }) {
+  const genders = ["Male", "Female"];
   const roles = new Set([
     p.role,
     "member",
@@ -100,6 +101,12 @@ export function PlayerForm({
         e.preventDefault();
         const f = new FormData(e.currentTarget);
         const role = f.get("role") || p.role;
+        const aliases = f
+          .get("aliases")
+          ?.toString()
+          .split("\n")
+          .map((alias) => alias.trim())
+          .filter(Boolean);
         if (
           role === "admin" &&
           p.role !== "admin" &&
@@ -112,6 +119,7 @@ export function PlayerForm({
           version: p.version,
           name: f.get("name"),
           gender: f.get("gender"),
+          ...(aliases && { aliases }),
           active: f.has("active"),
           role,
           groups: f.getAll("groups").map(Number),
@@ -126,26 +134,25 @@ export function PlayerForm({
       </label>
       <label>
         Gender
-        <input
-          required
-          name="gender"
-          defaultValue={p.gender}
-          list="gender"
-          maxLength={60}
-        />
+        <select name="gender" defaultValue={p.gender}>
+          {!genders.includes(p.gender) && (
+            <option value={p.gender}>{p.gender} (current)</option>
+          )}
+          {genders.map((gender) => (
+            <option key={gender}>{gender}</option>
+          ))}
+        </select>
       </label>
-      <datalist id="gender">
-        {[
-          ...new Set([
-            "Women",
-            "Men",
-            "Unspecified",
-            ...d.players.map((t) => t.gender),
-          ]),
-        ].map((g) => (
-          <option key={g}>{g}</option>
-        ))}
-      </datalist>
+      {p.aliases && (
+        <label>
+          Aliases (up to five, one per line)
+          <textarea
+            name="aliases"
+            rows={3}
+            defaultValue={p.aliases.join("\n")}
+          />
+        </label>
+      )}
       <label>
         Access
         <select

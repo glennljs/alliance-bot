@@ -128,7 +128,11 @@ class Tx:
         if role == "admin":
             await freeze_due(self)
         await self.run(
-            "INSERT OR IGNORE INTO players(tg,name,role) VALUES(?,?,?)", tg, name, role
+            "INSERT OR IGNORE INTO players(tg,name,role,registration_required) VALUES(?,?,?,?)",
+            tg,
+            name,
+            role,
+            int(role == "pending"),
         )
         if role == "admin":
             await self.run("UPDATE players SET role='admin' WHERE tg=?", tg)

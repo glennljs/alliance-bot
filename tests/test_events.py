@@ -1,10 +1,62 @@
 import json
 from unittest.mock import AsyncMock
 
-from conftest import act, create, login, state
+from conftest import act, create, login, state, submitted_registration
 
 from alliance import history
-from alliance.chat import attendance_summary, deliver_one, process_one
+from alliance.chat import attendance_summary, deliver_one, event_details, process_one
+
+
+def test_event_details_groups_attendees_by_gender():
+    event = dict(
+        id=4,
+        version=1,
+        title="Training",
+        event_type="Training",
+        start="2026-12-17T19:00",
+        end=None,
+        location="South Field",
+    )
+    players = [
+        dict(id=i, name=name, gender=gender, role="member")
+        for i, (name, gender) in enumerate(
+            [
+                ("Sam", "Male"),
+                ("Alex", "Male"),
+                ("Amelia", "Female"),
+                ("Rae", "Unspecified"),
+                ("Farah", "Female"),
+                ("Theo", "Male"),
+                ("Isabel", "Female"),
+                ("Quentin", "Male"),
+            ],
+            start=1,
+        )
+    ]
+    replies = [
+        dict(event=4, player=i, answer=answer, version=4)
+        for i, answer in enumerate(
+            ["yes", "limited", "yes", "limited", "no", "no", ""], start=1
+        )
+    ]
+    replies[2]["remark"] = "Bringing cones"
+    replies[1]["remark"] = "Arriving at 8pm"
+    replies[3]["remark"] = " \n "
+    data = dict(me=1, role="member", players=players, replies=replies)
+    text, buttons = event_details(data, event)
+
+    assert text.split("\n\n")[:7] == [
+        "Thursday 17 Dec 7pm · Training · South Field",
+        "4 attending (2 limited), 2 unavailable, 2 unanswered\n"
+        "Male Attending (2):\nAlex (Arriving at 8pm), Sam",
+        "Female Attending (1):\nAmelia",
+        "Unspecified Attending (1):\nRae (limited)",
+        "Unavailable (2):\nFarah, Theo",
+        "Unanswered (2):\nIsabel, Quentin",
+        "Your RSVP: Yes",
+    ]
+    assert text.endswith("RSVP Thursday 17 Dec 2026 7pm Training 0.5 - Light drills only")
+    assert buttons[0][0] == ("Yes", "vote:4:1:4:yes")
 
 
 async def test_typed_event_reschedule(api):
@@ -15,12 +67,14 @@ async def test_typed_event_reschedule(api):
         location="Park",
         start="2037-02-14T09:00",
         end="2037-02-15T17:00",
+        description="Bring shoes.\nMeet by the gate.",
     )
     for invalid in [
         dict(event_type="Practice"),
         dict(end=fields["start"]),
         dict(end="2037-02-13T17:00"),
         dict(end="2037-02-31T09:00"),
+        dict(description="x" * 501),
     ]:
         assert (await act(api, owner, "event", **(fields | invalid))).status_code == 422
     eid = (await act(api, owner, "event", **fields)).json()["event"]
@@ -41,12 +95,21 @@ async def test_typed_event_reschedule(api):
     before = (await state(api, owner)).json()
     assert before["events"][0]["end"] == fields["end"]
     assert "Tournament" in attendance_summary(before, before["events"][0])
+    assert fields["description"] in attendance_summary(before, before["events"][0])
+    description = fields.pop("description")
     fields.update(id=eid, version=1, title="Cup", start="2037-03-14T09:00", end=None)
     assert (await act(api, owner, "event", **fields)).is_success
     after = (await state(api, owner)).json()
     assert after["replies"] == before["replies"]
     assert after["events"][0]["event_type"] == "Tournament"
     assert after["events"][0]["end"] is None
+    assert after["events"][0]["description"] == description
+
+    guest = await login(api, 22)
+    assert (await state(api, guest)).status_code == 403
+    invite = await act(api, owner, "invite", event=eid, version=2)
+    assert (await act(api, guest, "redeem", code=invite.json()["code"])).is_success
+    assert (await state(api, guest)).json()["events"][0]["description"] == description
 
 
 async def test_guest_reentry_and_cancellation(api):
@@ -110,6 +173,7 @@ async def test_event_time_roster_survives_later_changes(api, monkeypatch):
         active=False,
         groups=[1],
     )
+    await submitted_registration(api, 22, "Alex")
     assert (await act(api, owner, "player", **player)).is_success
     eid = await create(api, owner)
     second = await create(api, owner, 12)
@@ -127,13 +191,14 @@ async def test_event_time_roster_survives_later_changes(api, monkeypatch):
     monkeypatch.setattr(history, "local_time", lambda tx: "2030-01-01T10:00")
     # No snapshot between the start and the first membership change.
     assert (await act(api, owner, "remove_group", id=1, name="Juniors")).is_success
-    player.update(version=3, role="suspended", groups=[])
+    player.update(version=3, role="suspended", gender="Female", groups=[])
     assert (await act(api, owner, "player", **player)).is_success
     view = (await state(api, guest)).json()
     assert view["events"][0]["attendees"] == ["Alex"]
     assert "history" not in view["events"][0] and not view["players"]
     assert (await act(api, owner, "revoke", id=invite["invite"])).is_success
     player.update(id=4, version=1, role="member", name="New")
+    await submitted_registration(api, 44, "New")
     assert (await act(api, owner, "player", **player)).is_success
     data = (await state(api, later)).json()
     past, future = data["events"]
@@ -176,8 +241,8 @@ def test_upgrade_existing_calendar(tmp_path, monkeypatch):
     command.upgrade(cfg, "head")
     with sqlite3.connect(db) as conn:
         assert conn.execute(
-            "SELECT event_type,end,version FROM events ORDER BY id"
-        ).fetchall() == [("Scrim", None, 3), ("Training", None, 1)]
+            "SELECT event_type,end,version,description FROM events ORDER BY id"
+        ).fetchall() == [("Scrim", None, 3, ""), ("Training", None, 1, "")]
         assert conn.execute("SELECT event,estimated FROM event_rosters").fetchall() == [
             (1, 1)
         ]

@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .core import Problem, allowed, digest, require
 from .history import freeze_due
+from .player_profile import profile_values, record_edit
+from .registration import review
 
 Label = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)
@@ -23,6 +25,7 @@ class SavePlayer(Command):
     name: Label
     role: Literal["pending", "member", "admin", "suspended", "guest"]
     gender: Label
+    aliases: list[Label] | None = None
     active: bool
     groups: list[Id] = Field(max_length=100)
 
@@ -108,6 +111,11 @@ async def roster_action(tx, p, c):
     if isinstance(c, SavePlayer):
         target = await tx.one("SELECT * FROM players WHERE id=?", c.id)
         current(target, c.version)
+        approving = (
+            c.role in ("member", "admin")
+            and target["role"] not in ("member", "admin")
+            and (target["registration_required"] or target["role"] == "pending")
+        )
         if target["role"] != c.role:
             require(
                 target["tg"] != tx.cfg.owner_telegram_id
@@ -115,21 +123,36 @@ async def roster_action(tx, p, c):
             )
             if "admin" in (target["role"], c.role):
                 require(p["tg"] == tx.cfg.owner_telegram_id)
-            if target["role"] == "guest":
+            if target["role"] == "guest" and not approving:
                 await tx.run("UPDATE invites SET revoked=1 WHERE player=?", c.id)
         groups = {g["id"] for g in await tx.rows("SELECT id FROM groups")}
         require(set(c.groups) <= groups, "Groups changed", 409)
+        if approving:
+            require(
+                c.role == "member",
+                "Approve the registration before granting admin access.",
+                409,
+            )
+            await review(tx, p, c.id, None, "approved")
+            target = await tx.one("SELECT * FROM players WHERE id=?", c.id)
+            values = target
+        else:
+            values = profile_values(target, c.name, c.gender, c.aliases)
         await tx.run(
-            "UPDATE players SET name=?,gender=?,role=?,active=?,version=version+1 WHERE id=?",
-            c.name,
-            c.gender,
+            "UPDATE players SET name=?,gender=?,aliases=?,role=?,active=?,version=version+? WHERE id=?",
+            values["name"],
+            values["gender"],
+            values["aliases"],
             c.role,
             c.active,
+            int(not approving),
             c.id,
         )
         await tx.run("DELETE FROM memberships WHERE player=?", c.id)
         for gid in set(c.groups):
             await tx.run("INSERT INTO memberships VALUES(?,?)", c.id, gid)
+        if not approving:
+            await record_edit(tx, p, target, values)
         subject = c.id
     elif isinstance(c, Grouping):
         subject = 1

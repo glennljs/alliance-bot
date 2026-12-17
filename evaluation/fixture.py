@@ -106,6 +106,10 @@ def prepare(path, case):
             conn.execute(
                 "INSERT INTO players(id,tg,name,role) VALUES(7,80007,'Morgan','pending')"
             )
+            conn.execute(
+                """INSERT INTO registrations(player,name,aliases,gender,status,version)
+                   VALUES(7,'Morgan','[]','Male','submitted',1)"""
+            )
         f = case.fixture
         if f == "earlier_scrim":
             conn.execute("UPDATE events SET start='2037-12-18T19:00' WHERE id=93")

@@ -52,7 +52,7 @@ function App() {
           <>
             <p>
               {q.error instanceof Failure && q.error.status === 403
-                ? "Ask an admin to approve you, or enter your guest invitation."
+                ? "Send /register in the Alliance bot chat to apply or check your registration. If you’re a guest, enter your invitation below."
                 : q.error.message}
             </p>
             {q.error instanceof Failure && q.error.status === 403 && (

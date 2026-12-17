@@ -4,6 +4,7 @@ export type Player = {
   telegram_id?: number;
   role: string;
   gender: string;
+  aliases?: string[];
   active: number;
   groups: number[];
   events: number[];
@@ -27,6 +28,7 @@ export type TeamEvent = {
   id: number;
   title: string;
   location: string;
+  description: string;
   start: string;
   cancelled: number;
   version: number;
@@ -75,29 +77,34 @@ const eligible = (p: Player, e: TeamEvent) =>
 export function participants(d: State, e: TeamEvent): Participant[] {
   return e.history?.players ?? d.players.filter((p) => eligible(p, e));
 }
+const weekdayDate = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "UTC",
+  weekday: "long",
+  day: "numeric",
+  month: "short",
+});
+export function date(value: string) {
+  return weekdayDate.format(new Date(value.slice(0, 10))).replace(",", "");
+}
+export function clockTime(value: string) {
+  const [hour, minute] = value.split(":");
+  const hours = Number(hour);
+  return `${hours % 12 || 12}${minute === "00" ? "" : ":" + minute}${hours < 12 ? "am" : "pm"}`;
+}
 export function eventTime(e: TeamEvent) {
-  const start = date(e) + " " + e.start.slice(0, 4) + " · " + e.start.slice(-5);
+  const start = `${date(e.start)} ${clockTime(e.start.slice(-5))}`;
   if (!e.end) return start;
+  const endTime = clockTime(e.end.slice(-5));
   const end =
     e.start.slice(0, 10) === e.end.slice(0, 10)
-      ? e.end.slice(-5)
-      : date({ ...e, start: e.end }) +
-        " " +
-        e.end.slice(0, 4) +
-        " · " +
-        e.end.slice(-5);
+      ? endTime
+      : `${date(e.end)} ${endTime}`;
   return start + " – " + end;
 }
 export function lookup(d: State) {
   const rows = new Map(d.replies.map((r) => [r.event + "-" + r.player, r]));
   return (e: TeamEvent, id = d.me) => rows.get(e.id + "-" + id);
 }
-export const date = (e: TeamEvent) =>
-  new Date(e.start).toLocaleDateString("en-GB", {
-    weekday: "short",
-    day: "numeric",
-    month: "short",
-  });
 export const initials = (name: string) =>
   name
     .split(/\s+/)

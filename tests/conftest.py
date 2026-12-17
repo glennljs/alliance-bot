@@ -68,6 +68,16 @@ async def act(api, headers, kind, **fields):
     )
 
 
+async def submitted_registration(api, telegram_id, name):
+    async with api.db.transaction() as tx:
+        await tx.run(
+            """INSERT INTO registrations(player,name,aliases,gender,status,version)
+               SELECT id,?,'[]','Female','submitted',1 FROM players WHERE tg=?""",
+            name,
+            telegram_id,
+        )
+
+
 async def create(api, h, hour=10):
     return (
         await act(

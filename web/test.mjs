@@ -151,16 +151,46 @@ try {
       await page.getByText("New event").click();
       await page.getByLabel("Event type").selectOption("Tournament");
       await page.getByLabel("Title").fill("Autumn Cup");
-      await page.getByLabel("Start ·").fill("2040-10-20T09:00");
-      await page.getByLabel("End ·").fill("2040-10-21T18:00");
+      await page.getByLabel("Start ·").fill("2040-10-20T19:30");
+      await page.getByLabel("End ·").fill("2040-10-21T00:00");
       await page.getByLabel("Location").fill("North Field");
+      const description = "Bring shoes.\nMeet by the gate.";
+      await page.getByLabel("Description (optional)").fill(description);
       await page.getByText("Save event").click();
       await page.locator("dialog").waitFor({ state: "hidden" });
       await page.getByRole("button", { name: "Events", exact: true }).click();
       await page.getByText("Autumn Cup").click();
       const dialog = page.getByRole("dialog");
       await dialog.getByText("Tournament").waitFor();
-      await dialog.getByText(/20 Oct 2040.*21 Oct 2040/).waitFor();
+      await dialog
+        .getByText(/Saturday 20 Oct 7:30pm – Sunday 21 Oct 12am/)
+        .waitFor();
+      assert.equal(
+        await dialog.getByText("Bring shoes. Meet by the gate.").innerText(),
+        description,
+      );
+      await page.getByLabel("Close", { exact: true }).click();
+      await page.getByRole("button", { name: "Roster", exact: true }).click();
+      const owner = page.getByRole("button", {
+        name: /\bTest\s+admin.*active$/,
+      });
+      await owner.click();
+      const gender = dialog.getByLabel("Gender");
+      assert.deepEqual(await gender.locator("option").allTextContents(), [
+        "Unspecified (current)",
+        "Male",
+        "Female",
+      ]);
+      await gender.selectOption("Female");
+      await dialog.getByLabel("Aliases").fill("Captain\nT");
+      await dialog.getByRole("button", { name: "Save player" }).click();
+      await dialog.waitFor({ state: "hidden" });
+      await owner.click();
+      assert.equal(await gender.inputValue(), "Female");
+      assert.equal(
+        await dialog.getByLabel("Aliases").inputValue(),
+        "Captain\nT",
+      );
     }
     assert.deepEqual(errors, []);
     await page.close();

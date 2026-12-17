@@ -17,6 +17,8 @@ import {
   participants,
   lookup,
   date,
+  clockTime,
+  eventTime,
   initials,
   labels,
 } from "./core";
@@ -48,8 +50,8 @@ export function Name({ p }: { p: Participant }) {
 }
 export function note(r?: Reply) {
   return [
-    r?.arrival && "From " + r.arrival,
-    r?.departure && "Until " + r.departure,
+    r?.arrival && "From " + clockTime(r.arrival),
+    r?.departure && "Until " + clockTime(r.departure),
     r?.remark,
   ]
     .filter(Boolean)
@@ -147,7 +149,7 @@ export function Matrix({ data: d, open }: Props) {
                   aria-label={
                     (mine ? "Edit" : p.name) +
                     " " +
-                    date(e) +
+                    eventTime(e) +
                     " " +
                     labels[r?.answer || ""]
                   }
@@ -254,9 +256,9 @@ export function Matrix({ data: d, open }: Props) {
                     className="date"
                     onClick={() => open({ type: "detail", event: e })}
                   >
-                    {date(e)}
+                    {date(e.start)}
                     <small>
-                      {e.start.slice(-5)} · {e.title}
+                      {clockTime(e.start.slice(-5))} · {e.title}
                     </small>
                   </button>
                 </th>

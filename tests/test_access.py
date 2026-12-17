@@ -1,4 +1,4 @@
-from conftest import act, create, login, signed, state
+from conftest import act, create, login, signed, state, submitted_registration
 
 from alliance.chat import process_one
 from alliance.core import DB, now
@@ -56,7 +56,11 @@ async def test_approval_and_versioning(api):
     headers = {**owner, "Idempotency-Key": "one"}
     assert (await act(api, headers, "group", name="Open")).is_success
     assert (await act(api, headers, "group", name="Mixed")).status_code == 409
-    player = dict(id=2, name="Kim", active=False, gender="Women", groups=[1])
+    player = dict(id=2, name="Kim", active=False, gender="Male", groups=[1])
+    assert (
+        await act(api, owner, "player", role="member", version=1, **player)
+    ).status_code == 409
+    await submitted_registration(api, 22, "Kim")
     assert (
         await act(api, owner, "player", role="member", version=1, **player)
     ).is_success
@@ -64,6 +68,8 @@ async def test_approval_and_versioning(api):
     assert view["role"] == "member"
     kim = next(p for p in view["players"] if p["name"] == "Kim")
     assert not kim["active"] and kim["groups"] == [1] and not kim["telegram_id"]
+    assert kim["gender"] == "Female"
+    player["gender"] = kim["gender"]
     assert (
         await act(api, member, "player", role="admin", version=2, **player)
     ).status_code == 403

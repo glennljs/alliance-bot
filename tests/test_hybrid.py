@@ -1,8 +1,11 @@
+import asyncio
 import json
+from datetime import datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from conftest import act, create, login, state
+from aiogram.exceptions import TelegramNetworkError
+from conftest import act, create, login, state, submitted_registration
 
 from alliance import hybrid
 from alliance.chat import deliver_one, process_one
@@ -29,6 +32,12 @@ async def chat(api, monkeypatch):
         if question == "race":
             await act(api, owner, "cancel", event=event, version=1)
         items = [dict(entry=1, answer="no")]
+        if question.startswith("RSVP Tuesday 1 Jan 2030 10am Training 0.5"):
+            items = [dict(entry=1, answer="limited")]
+            if " - " in question:
+                items[0].update(
+                    timing="arrival", arrival="11:00", remark="reaching late at 11am"
+                )
         if question == "invalid":
             items.append(dict(entry=99, answer="yes"))
         fn = dict(name="draft_rsvps", arguments=json.dumps(dict(items=items)))
@@ -36,7 +45,7 @@ async def chat(api, monkeypatch):
 
     monkeypatch.setattr(hybrid, "complete", complete)
 
-    async def send(text, button=False, tg=11):
+    async def send(text, button=False, tg=11, *, bot=None):
         async with api.db.transaction() as tx:
             await tx.run(
                 "INSERT INTO updates(payload) VALUES(?)",
@@ -49,7 +58,7 @@ async def chat(api, monkeypatch):
                     )
                 ),
             )
-        assert await process_one(api.db)
+        assert await process_one(api.db, bot)
         async with api.db.transaction() as tx:
             return json.loads(
                 (await tx.one("SELECT body FROM deliveries ORDER BY id DESC LIMIT 1"))[
@@ -60,11 +69,120 @@ async def chat(api, monkeypatch):
     return owner, event, send
 
 
+@pytest.mark.parametrize("typing_fails", [False, True])
+async def test_typing_during_model_reply(chat, monkeypatch, typing_fails):
+    _, _, send = chat
+    typing_started = asyncio.Event()
+    typing_task = None
+
+    async def send_chat_action(**kwargs):
+        nonlocal typing_task
+        typing_task = asyncio.current_task()
+        typing_started.set()
+        if typing_fails:
+            raise TelegramNetworkError(method=None, message="Network unavailable")
+        await asyncio.Future()
+
+    async def complete(cfg, messages, options):
+        await asyncio.wait_for(typing_started.wait(), timeout=1)
+        return {"content": "Here’s your answer."}
+
+    bot = AsyncMock()
+    bot.send_chat_action.side_effect = send_chat_action
+    monkeypatch.setattr(hybrid, "complete", complete)
+
+    await send("/events", bot=bot)
+    bot.send_chat_action.assert_not_awaited()
+
+    reply = await send("When is training?", bot=bot)
+    assert reply["text"] == "Here’s your answer."
+    bot.send_chat_action.assert_awaited_once_with(chat_id=11, action="typing")
+    assert typing_task is not None and typing_task.done()
+
+
+async def test_plain_text_rsvp_from_event_details(api, chat):
+    owner, event, send = chat
+    detail = await send(f"show:{event}", True)
+    example = detail["text"].splitlines()[-1]
+    request = example.split(" - ")[0]
+    invalid = await send(request)
+    assert "needs a remark" in invalid["text"]
+    assert not invalid["buttons"]
+    await send(f"/rsvp {event}.1.0 0.5 11:00 - reaching late at 11am")
+    assert not (await state(api, owner)).json()["replies"]
+
+    draft = await send(request + " - reaching late at 11am")
+    assert "Limited (0.5)" in draft["text"] and "reaching late at 11am" in draft["text"]
+    assert not (await state(api, owner)).json()["replies"]
+    confirm = draft["buttons"][0][0][1]
+    assert "is set to Limited (0.5)" in (await send(confirm, True))["text"]
+    rsvp = (await state(api, owner)).json()["replies"][0]
+    assert (rsvp["answer"], rsvp["arrival"], rsvp["remark"]) == (
+        "limited",
+        "11:00",
+        "reaching late at 11am",
+    )
+
+
+async def test_plain_text_event_description_draft(api, chat, monkeypatch):
+    owner, _, send = chat
+    request = "Training on thursday at 7pm at CCAB, bring shoes"
+    start = "2030-01-03T19:00"
+
+    async def complete(cfg, messages, options):
+        question = messages[-1]["content"]
+        calendar = json.loads(messages[1]["content"].split("\n", 1)[1])["calendar"]
+        if question == request:
+            tool = "draft_new_events"
+            item = dict(start=start, location="CCAB", description="bring shoes")
+        else:
+            assert question == "Clear the description for Thursday's training"
+            event = next(e for e in calendar if e["start"] == start)
+            assert event["description"] == "bring shoes"
+            tool = "draft_event_edits"
+            item = dict(entry=event["entry"], description="")
+        schema = next(
+            o["function"]["parameters"]
+            for o in options
+            if o["function"]["name"] == tool
+        )
+        assert "description" in schema["properties"]["items"]["items"]["properties"]
+        fn = dict(name=tool, arguments=json.dumps(dict(items=[item])))
+        return dict(tool_calls=[dict(id="1", function=fn)])
+
+    async def events():
+        return (await state(api, owner)).json()["events"]
+
+    monkeypatch.setattr(hybrid, "complete", complete)
+    draft = await send(request)
+    assert "Thursday 3 Jan 7pm · CCAB" in draft["text"]
+    assert "Description · bring shoes" in draft["text"]
+    assert all(e["start"] != start for e in await events())
+    await send(draft["buttons"][0][0][1], True)
+
+    event = next(e for e in await events() if e["start"] == start)
+    assert (event["location"], event["description"]) == ("CCAB", "bring shoes")
+    view = await send(f"show:{event['id']}", True)
+    assert "\n\nbring shoes\n\n" in view["text"]
+
+    draft = await send("Clear the description for Thursday's training")
+    assert "Description · bring shoes → unset" in draft["text"]
+    assert next(e for e in await events() if e["id"] == event["id"])["description"]
+    await send(draft["buttons"][0][0][1], True)
+    assert (
+        next(e for e in await events() if e["id"] == event["id"])["description"] == ""
+    )
+
+
 async def test_only_latest_button_can_save_once(api, chat):
     owner, event, send = chat
-    old = (await send("no"))["buttons"][0][0][1]
+    draft = await send("no")
+    old = draft["buttons"][0][0][1]
     await send(old)
-    current = (await send("Confirm"))["buttons"][0][0][1]
+    review = await send("Confirm")
+    assert review["text"] == draft["text"]
+    assert review["text"].endswith("Tap Confirm to go ahead.")
+    current = review["buttons"][0][0][1]
     assert current != old
     assert "expired" in (await send(old, True))["text"]
     invite = await act(api, owner, "invite", event=event, version=1)
@@ -73,7 +191,9 @@ async def test_only_latest_button_can_save_once(api, chat):
     current = (await send("no"))["buttons"][0][0][1]
     assert "expired" in (await send(current, True, 22))["text"]
     assert not (await state(api, owner)).json()["replies"]
-    assert "Saved" in (await send(current, True))["text"]
+    assert (await send(current, True))["text"] == (
+        "Your RSVP for Training on Tuesday 1 Jan 10am is set to No."
+    )
     assert "expired" in (await send(current, True))["text"]
     replies = (await state(api, owner)).json()["replies"]
     assert [(r["answer"], r["version"]) for r in replies] == [("no", 1)]
@@ -92,7 +212,7 @@ async def test_invalidated_draft(api, chat, reason):
         assert (await act(api, owner, "cancel", event=event, version=1)).is_success
         bot = AsyncMock()
         assert await deliver_one(api.db, bot)
-        assert "Team data changed" in str(bot.send_message.await_args)
+        assert "Team details changed" in str(bot.send_message.await_args)
         assert "Park" not in str(bot.send_message.await_args)
     assert "expired" in (await send(confirm[1], True))["text"]
     assert not (await state(api, owner)).json()["replies"]
@@ -106,6 +226,52 @@ async def test_fail_closed(api, chat):
     assert not (await state(api, owner)).json()["replies"]
 
 
+@pytest.mark.parametrize("scenario", ["empty", "submitted", "member"])
+async def test_read_registration_requests_in_chat(api, chat, monkeypatch, scenario):
+    _, _, send = chat
+    await login(api, 22)
+    await login(api, 33)
+    if scenario != "empty":
+        await submitted_registration(api, 33, "Applicant Name")
+    if scenario == "member":
+        async with api.db.transaction() as tx:
+            await tx.run("UPDATE players SET role='member' WHERE tg=22")
+
+    expected = {
+        "empty": "No registration requests are awaiting review.",
+        "submitted": "One registration request is awaiting review for Applicant Name.",
+        "member": "Please ask a team admin for help with that request.",
+    }[scenario]
+    calls = 0
+
+    async def complete(cfg, messages, options):
+        nonlocal calls
+        calls += 1
+        name = "read_registration_requests"
+        available = {option["function"]["name"] for option in options}
+        assert (name in available) == (scenario != "member")
+        if messages[-1]["role"] == "tool":
+            applicants = ["Applicant Name"] if scenario == "submitted" else []
+            assert scenario != "member"
+            assert json.loads(messages[-1]["content"]) == {
+                "count": len(applicants),
+                "applicants": applicants,
+            }
+            return dict(content=expected)
+        if scenario == "member":
+            assert "Applicant Name" not in messages[1]["content"]
+        return dict(
+            tool_calls=[dict(id="queue", function=dict(name=name, arguments="{}"))]
+        )
+
+    monkeypatch.setattr(hybrid, "complete", complete)
+    telegram_id = 22 if scenario == "member" else 11
+    reply = await send("Any pending registration requests?", tg=telegram_id)
+    assert reply["text"] == expected
+    assert not reply["buttons"]
+    assert calls == (1 if scenario == "member" else 2)
+
+
 @pytest.fixture
 async def team(api):
     from alliance.attendance import snapshot
@@ -115,6 +281,7 @@ async def team(api):
     await create(api, owner, 12)
     await login(api, 22)
     await login(api, 33)
+    await submitted_registration(api, 33, "Player 33")
     async with api.db.transaction() as tx:
         await tx.run("UPDATE players SET role='member', active=0 WHERE tg=22")
         await tx.run("INSERT INTO groups VALUES(1,'Juniors')")
@@ -154,7 +321,7 @@ def test_cancellation_skips_inactive_dates(team):
     items = [dict(action="cancel", entry=i) for i in (1, 2)]
     plan = hybrid.build(team, LOCAL, "draft_event_status", items)
     assert len(plan["actions"]) == 1
-    assert "10:00" in plan["preview"] and "12:00" not in plan["preview"]
+    assert "10am" in plan["preview"] and "12pm" not in plan["preview"]
     with pytest.raises(hybrid.Problem, match="already cancelled"):
         hybrid.build(team, LOCAL, "draft_event_status", items[1:])
 
@@ -196,6 +363,7 @@ def test_early_departure_requires_known_end():
 
 async def test_hybrid_context_and_followup(team):
     first = team["events"][0]
+    next(p for p in team["players"] if p["id"] == team["me"])["gender"] = "Female"
     team["replies"].append(
         dict(
             event=first["id"], player=team["me"], answer="yes", remark="bringing cones"
@@ -205,11 +373,14 @@ async def test_hybrid_context_and_followup(team):
     assert "telegram_id" not in json.dumps(ctx)
     assert "bringing cones" not in json.dumps(ctx)
     assert "location" not in ctx["calendar"][1]
+    assert next(p for p in ctx["calendar"][0]["players"] if p.get("you"))["gender"] == "Female"
 
     async def send(messages, options):
         if messages[-1]["role"] == "tool":
             assert messages[-1]["tool_call_id"] == "lookup"
-            assert "bringing cones" in messages[-1]["content"]
+            rows = json.loads(messages[-1]["content"])["1"]["players"]
+            own = next(p for p in rows if p.get("you"))
+            assert (own["gender"], own["note"]) == ("Female", "bringing cones")
             return dict(content="Bringing cones.")
         assert messages[-2]["content"] == "You're attending."
         fn = dict(name="read_team", arguments='{"entries":[1],"notes":true}')
@@ -271,8 +442,90 @@ async def test_bulk_confirmation_rolls_back_on_conflict(api, chat):
             tx, player, ctx, "move both", (plan["preview"], plan)
         )
     result = await send(buttons[0][0][1], True)
-    assert "Saved" not in result["text"]
+    assert "I couldn’t save those changes" in result["text"]
     assert (await state(api, owner)).json()["events"] == data["events"]
+
+
+@pytest.fixture
+def confirm_draft(api, chat):
+    from alliance import conversation
+    from alliance.attendance import snapshot
+
+    async def confirm(tool, item):
+        async with api.db.transaction() as tx:
+            player = await tx.identify(11, "Player 11")
+            data = await snapshot(tx, player)
+            ctx = await conversation.state(tx, player, data)
+            plan = hybrid.build(data, LOCAL, tool, [item])
+            _, buttons, _ = await conversation.remember(
+                tx, player, ctx, item.get("action", tool), (plan["preview"], plan)
+            )
+        return await chat[2](buttons[0][0][1], True)
+
+    return confirm
+
+
+async def test_event_edit_and_invitation_receipts(api, chat, confirm_draft):
+    owner, event, send = chat
+    update = await confirm_draft("draft_renames", dict(entry=1, title="Friendly Match"))
+    assert update["text"] == "Updated Friendly Match on Tuesday 1 Jan 10am."
+    assert (await state(api, owner)).json()["events"][0]["title"] == "Friendly Match"
+    invite = await confirm_draft("draft_team", dict(action="invite", entry=1))
+    intro, join = invite["text"].splitlines()
+    assert "guest invitation for Friendly Match" in intro
+    assert "privately" in intro and join.startswith("/join ")
+    assert (await send(join, tg=22))[
+        "text"
+    ] == "You’re in! Open /events to see your event and RSVP."
+    assert len((await state(api, owner)).json()["invites"]) == 1
+    assert (await send(f"show:{event}", True, 22))["buttons"]
+
+
+@pytest.mark.parametrize("send_at", [None, "2030-01-01T09:00"])
+async def test_notice_receipt_and_delivery(api, confirm_draft, send_at):
+    await login(api, 22)
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE players SET role='member' WHERE tg=22")
+    receipt = await confirm_draft(
+        "draft_notice",
+        dict(entry=1, action="remind", audience="everyone", send_at=send_at),
+    )
+    async with api.db.transaction() as tx:
+        delivery = await tx.one("SELECT body,due FROM deliveries WHERE tg=22")
+        assert json.loads(delivery["body"])["buttons"][0][0][0] == "View event"
+    if send_at:
+        assert receipt["text"] == (
+            "I’ve scheduled the RSVP reminder for Tuesday 1 Jan 9am. It’s queued for 2 people."
+        )
+        assert (
+            delivery["due"]
+            == datetime.fromisoformat(send_at)
+            .replace(tzinfo=api.db.cfg.zone)
+            .timestamp()
+        )
+    else:
+        assert receipt["text"] == "The RSVP reminder is queued for 2 people."
+        bot = AsyncMock()
+        for _ in range(3):
+            assert await deliver_one(api.db, bot)
+        member_text = next(
+            call.args[1]
+            for call in bot.send_message.await_args_list
+            if call.args[0] == 22
+        )
+        assert member_text.startswith(
+            "Quick reminder to RSVP for Training on Tuesday 1 Jan 10am"
+        )
+        assert member_text.endswith("Tap View event to reply.")
+
+
+def test_long_preview_asks_to_split(team):
+    items = [
+        dict(start=f"2030-01-{day:02}T11:00", title="x" * 60, location="y" * 60)
+        for day in range(2, 30)
+    ]
+    with pytest.raises(hybrid.Problem, match="split it into smaller batches"):
+        hybrid.build(team, LOCAL, "draft_new_events", items)
 
 
 @pytest.mark.parametrize("correction", ["fail", "invalid", "unsure"])
@@ -283,7 +536,7 @@ async def test_failed_or_ambiguous_correction_revokes_button(api, chat, correcti
     assert "expired" in (await send(old, True))["text"]
     assert not (await state(api, owner)).json()["replies"]
     review = await send("Confirm")
-    assert "unset → no" in review["text"]
+    assert "Unanswered → No" in review["text"]
     assert review["buttons"][0][0][1] != old
 
 
@@ -311,9 +564,9 @@ async def test_button_expires_before_model_call_finishes(api, chat, monkeypatch)
 
     monkeypatch.setattr(hybrid, "complete", correct)
     revised = await send("Actually yes")
-    assert "unset → yes" in revised["text"]
+    assert "Unanswered → Yes" in revised["text"]
     assert "expired" in (await send(old, True))["text"]
-    assert "Saved" in (await send(revised["buttons"][0][0][1], True))["text"]
+    assert "is set to Yes" in (await send(revised["buttons"][0][0][1], True))["text"]
     assert (await state(api, owner)).json()["replies"][0]["answer"] == "yes"
 
 
@@ -362,11 +615,18 @@ def test_preview_includes_derived_changes(team):
         [dict(entry=1, start="2030-01-01T14:00", location="Field")],
     )
     for text in (
-        "Start · 2030-01-01T10:00 → 2030-01-01T14:00",
-        "End · 2030-01-01T11:00 → 2030-01-01T15:00",
+        "Start · Tuesday 1 Jan 10am → Tuesday 1 Jan 2pm",
+        "End · Tuesday 1 Jan 11am → Tuesday 1 Jan 3pm",
         "Venue · Park → Field",
     ):
         assert text in plan["preview"]
+    plan = hybrid.build(
+        team,
+        LOCAL,
+        "draft_event_edits",
+        [dict(entry=1, start="2031-01-01T10:00")],
+    )
+    assert "Start · Tuesday 1 Jan 2030 10am → Wednesday 1 Jan 2031 10am" in plan["preview"]
     team["replies"].append(
         dict(
             event=team["events"][0]["id"],
@@ -379,8 +639,8 @@ def test_preview_includes_derived_changes(team):
         )
     )
     plan = hybrid.build(team, LOCAL, "draft_rsvps", [dict(entry=1, answer="no")])
-    assert "Arrival · 10:15 → unset" in plan["preview"]
-    assert "Departure · 10:45 → unset" in plan["preview"]
+    assert "Arrival · 10:15am → unset" in plan["preview"]
+    assert "Departure · 10:45am → unset" in plan["preview"]
     assert plan["actions"][0]["remark"] == "cones"
 
 
@@ -409,10 +669,131 @@ async def test_invalid_rsvp_gets_no_draft(team, fields):
     assert "one change per event" not in str(caught.value)
 
 
-@pytest.mark.parametrize("conflict", [False, True])
-async def test_bulk_group_confirmation(api, chat, monkeypatch, conflict):
+@pytest.mark.parametrize(
+    ("phase", "change"),
+    [
+        (phase, change)
+        for phase in ("model", "delivery", "confirm")
+        for change in ("unrelated_rsvp", "player_edit", "group_removed")
+    ]
+    + [("confirm", "admin_demoted")],
+)
+async def test_membership_draft_checks_relevant_changes(
+    api, chat, monkeypatch, phase, change
+):
+    owner, event, send = chat
+    async with api.db.transaction() as tx:
+        await tx.run("INSERT INTO groups(id,name) VALUES(1,'AO')")
+        await tx.run(
+            "INSERT INTO players(tg,name,aliases,role) VALUES(22,'Ryan',?,'member')",
+            '["bz"]',
+        )
+        await tx.run("INSERT INTO players(tg,name,role) VALUES(33,'Teammate','member')")
+        await tx.run(
+            "INSERT INTO players(tg,name,role) VALUES(44,'Second admin','admin')"
+        )
+    teammate = await login(api, 33)
+
+    async def change_team():
+        if change == "unrelated_rsvp":
+            result = await act(
+                api,
+                teammate,
+                "reply",
+                event=event,
+                event_version=1,
+                version=0,
+                answer="yes",
+            )
+        elif change == "player_edit":
+            ryan = next(
+                p
+                for p in (await state(api, owner)).json()["players"]
+                if p["name"] == "Ryan"
+            )
+            result = await act(
+                api,
+                owner,
+                "player",
+                id=ryan["id"],
+                version=ryan["version"],
+                name="Ryan Tan",
+                role="member",
+                active=True,
+                gender=ryan["gender"],
+                groups=[],
+            )
+        elif change == "group_removed":
+            result = await act(api, owner, "remove_group", id=1, name="AO")
+        else:
+            admin = next(
+                p
+                for p in (await state(api, owner)).json()["players"]
+                if p["telegram_id"] == 44
+            )
+            result = await act(
+                api,
+                owner,
+                "player",
+                id=admin["id"],
+                version=admin["version"],
+                name=admin["name"],
+                role="member",
+                active=True,
+                gender=admin["gender"],
+                groups=[],
+            )
+        assert result.is_success
+
+    async def complete(cfg, messages, options):
+        if phase == "model":
+            await change_team()
+        args = {"items": [{"action": "add_to_group", "person": "bz", "group": "AO"}]}
+        return dict(
+            tool_calls=[
+                dict(function=dict(name="draft_team", arguments=json.dumps(args)))
+            ]
+        )
+
+    monkeypatch.setattr(hybrid, "complete", complete)
+    conflict = change != "unrelated_rsvp"
+    draft = await send("add bz to AO group", tg=44)
+    if conflict and phase == "model":
+        assert "Team details changed" in draft["text"]
+        assert not draft["buttons"]
+    else:
+        assert draft["text"].startswith("I can add Ryan to AO.")
+        if phase == "delivery":
+            await change_team()
+        bot = AsyncMock()
+        assert await deliver_one(api.db, bot)
+        sent = bot.send_message.await_args
+        if conflict and phase == "delivery":
+            assert "Team details changed" in sent.args[1]
+            assert sent.kwargs["reply_markup"] is None
+        else:
+            assert sent.args[1] == draft["text"]
+            assert sent.kwargs["reply_markup"] is not None
+        if phase == "confirm":
+            await change_team()
+        result = await send(draft["buttons"][0][0][1], True, tg=44)
+        if conflict:
+            assert "expired" in result["text"]
+        else:
+            assert result["text"] == "Ryan is now in AO."
+
+    ryan = next(
+        p for p in (await state(api, owner)).json()["players"] if p["telegram_id"] == 22
+    )
+    assert ryan["groups"] == ([] if conflict else [1])
+
+
+@pytest.mark.parametrize(("count", "conflict"), [(1, False), (4, False), (4, True)])
+async def test_group_confirmation(api, chat, monkeypatch, count, conflict):
     owner, _, send = chat
-    names = ["Ben Tan", "Ben Lee", "Ben Koh", "Ben Lim"]
+    names = (
+        ["Amelia Koh"] if count == 1 else ["Ben Tan", "Ben Lee", "Ben Koh", "Ben Lim"]
+    )
     async with api.db.transaction() as tx:
         await tx.run("INSERT INTO groups VALUES(1,'Mixed'),(2,'Div 1')")
         for i, name in enumerate(names, 20):
@@ -453,8 +834,13 @@ async def test_bulk_group_confirmation(api, chat, monkeypatch, conflict):
         }
 
     before = await members()
-    preview = await send("add all 4 bens to group div 1")
-    assert "Add 4 players to Div 1" in preview["text"]
+    preview = await send("add these players to div 1")
+    summary = (
+        "I can add Amelia Koh to Div 1."
+        if count == 1
+        else "I can add 4 players to Div 1."
+    )
+    assert preview["text"].startswith(summary)
     assert all(name in preview["text"] for name in names)
     assert await members() == before
     if conflict:
@@ -465,17 +851,28 @@ async def test_bulk_group_confirmation(api, chat, monkeypatch, conflict):
     token = preview["buttons"][0][0][1]
     result = await send(token, True)
     if conflict:
-        assert "Unable to save" in result["text"]
+        assert "I couldn’t save those changes" in result["text"]
         assert await members() == before
         return
-    assert "Saved 4" in result["text"]
+    assert result["text"] == (
+        "Amelia Koh is now in Div 1." if count == 1 else "Added 4 players to Div 1."
+    )
     assert await members() == {
         n: ([1, 2], active, v + 1) for n, (_, active, v) in before.items()
     }
     assert "expired" in (await send(token, True))["text"]
-    removal = await send("remove all 4 bens from div 1")
-    assert "Remove 4 players from Div 1" in removal["text"]
-    assert "Saved 4" in (await send(removal["buttons"][0][0][1], True))["text"]
+    removal = await send("remove these players from div 1")
+    summary = (
+        "I can remove Amelia Koh from Div 1."
+        if count == 1
+        else "I can remove 4 players from Div 1."
+    )
+    assert removal["text"].startswith(summary)
+    assert (await send(removal["buttons"][0][0][1], True))["text"] == (
+        "Removed Amelia Koh from Div 1."
+        if count == 1
+        else "Removed 4 players from Div 1."
+    )
     assert await members() == {
         n: ([1], active, v + 2) for n, (_, active, v) in before.items()
     }
@@ -489,10 +886,10 @@ def test_membership_batch_validation(team):
 
     partial = plan(add, dict(add, person="Player 22"))
     assert len(partial["actions"]) == 1
-    assert "Already up to date · Player 22" in partial["preview"]
+    assert "Already up to date: Player 22" in partial["preview"]
     for second, message in [
         (add, "only once"),
-        (dict(add, person="Missing"), "unique full name"),
+        (dict(add, person="Missing"), "full name as it appears on the roster"),
         (dict(add, person="Player 33"), "approved"),
         (dict(add, group="Mixed"), "one group"),
         (dict(add, action="remove_from_group"), "one group"),

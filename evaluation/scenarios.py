@@ -28,6 +28,18 @@ STORIES = catalogue(Case)
 
 EXTRA = [
     Case(
+        "missing_training_date",
+        ("Show me attendance for this Friday’s training",),
+        names=(),
+        contains=(
+            "no training",
+            "18 Dec|December 18|12-18",
+            "19 Dec|December 19|12-19",
+            "did you mean",
+        ),
+        excludes=(r"\b\d+ (?:attending|yes|limited|unanswered)\b",),
+    ),
+    Case(
         "earlier_scrim",
         ("What time did I put for leaving?",),
         (41,),
@@ -110,8 +122,8 @@ EXTRA = [
         ("Give me the attendance for both trainings this week",),
         (41, 7),
         contains=(
-            r"19 Dec 2037 09:00 · 4 attending\b",
-            r"20 Dec 2037 14:00 · 3 attending\b",
+            r"Saturday 19 Dec 9am · 4 attending\b",
+            r"Sunday 20 Dec 2pm · 3 attending\b",
         ),
     ),
     Case(

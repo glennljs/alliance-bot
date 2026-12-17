@@ -39,6 +39,12 @@ WRITES = [
         ],
     ),
     Case(
+        "infer_event_description",
+        ("Training on thursday at 7pm at CCAB, bring shoes",),
+        role="admin",
+        plan=[dict(training("2037-12-17", "19", "CCAB"), description="bring shoes")],
+    ),
+    Case(
         "no_edit",
         (
             "What would happen to the RSVPs if I moved training on Dec 19 to 10am? Don't change anything.",

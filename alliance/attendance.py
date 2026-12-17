@@ -2,7 +2,7 @@ import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field, StringConstraints, TypeAdapter, model_validator
 
 from .core import allowed, require
 from .history import attach_history, freeze_due, local_time
@@ -47,6 +47,10 @@ class Reply(Command):
 
 
 LocalDateTime = Annotated[str, Field(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d$")]
+EventType = Literal["Training", "Scrim", "Tournament", "Cohesion"]
+EventDescription = Annotated[
+    str, StringConstraints(strip_whitespace=True, max_length=500)
+]
 
 
 class Event(Command):
@@ -54,10 +58,11 @@ class Event(Command):
     id: Id | None = None
     version: Id | None = None
     title: Label
-    event_type: Literal["Training", "Scrim", "Tournament", "Cohesion"] = "Training"
+    event_type: EventType = "Training"
     start: LocalDateTime
     end: LocalDateTime | None = None
     location: Label
+    description: EventDescription = ""
 
     @model_validator(mode="after")
     def valid(self):
@@ -134,11 +139,16 @@ async def apply(tx, p, c):
     else:
         if c.id:
             eid = c.id
-            # Older clients omit the new fields. Preserve type and duration on edits.
+            # Older clients can omit fields such as type, end and description.
             event_type = (
                 c.event_type
                 if "event_type" in c.model_fields_set
                 else previous["event_type"]
+            )
+            description = (
+                c.description
+                if "description" in c.model_fields_set
+                else previous["description"]
             )
             end = c.end
             if "end" not in c.model_fields_set and previous["end"]:
@@ -149,23 +159,27 @@ async def apply(tx, p, c):
                     timespec="minutes"
                 )
             await tx.run(
-                "UPDATE events SET title=?,start=?,location=?,event_type=?,end=?,version=version+1 WHERE id=?",
+                """UPDATE events SET title=?,start=?,location=?,event_type=?,end=?,
+                   description=?,version=version+1 WHERE id=?""",
                 c.title,
                 c.start,
                 c.location,
                 event_type,
                 end,
+                description,
                 eid,
             )
         else:
             eid = (
                 await tx.run(
-                    "INSERT INTO events(title,start,location,event_type,end) VALUES(?,?,?,?,?)",
+                    """INSERT INTO events(title,start,location,event_type,end,description)
+                       VALUES(?,?,?,?,?,?)""",
                     c.title,
                     c.start,
                     c.location,
                     c.event_type,
                     c.end,
+                    c.description,
                 )
             ).lastrowid
         if not c.id or previous["start"] != c.start:
@@ -210,7 +224,7 @@ async def snapshot(tx, p):
         data["events"] = await tx.rows("SELECT * FROM events ORDER BY start")
         data["groups"] = await tx.rows("SELECT * FROM groups ORDER BY name")
         players = await tx.rows(
-            """SELECT id,name,role,gender,active,version,CASE WHEN ? THEN tg END AS telegram_id FROM players WHERE ?
+            """SELECT id,name,role,gender,aliases,active,version,CASE WHEN ? THEN tg END AS telegram_id FROM players WHERE ?
             OR role IN ('member','admin') OR (role='guest' AND EXISTS
             (SELECT 1 FROM invites WHERE player=players.id AND revoked=0)) ORDER BY name""",
             admin,
@@ -218,7 +232,20 @@ async def snapshot(tx, p):
         )
         by_id = {row["id"]: row for row in players}
         for row in players:
+            aliases = json.loads(row.pop("aliases"))
             row.update(groups=[], events=[])
+            if row["role"] in ("member", "admin") or (admin and row["role"] == "suspended"):
+                row["aliases"] = aliases
+        for registration in await tx.rows(
+            "SELECT player,name,gender FROM registrations WHERE status='submitted'"
+        ):
+            row = by_id.get(registration["player"])
+            if not row:
+                continue
+            if admin and row["role"] in ("pending", "guest"):
+                row.update(name=registration["name"], registration_status="submitted")
+                if registration["gender"]:
+                    row["gender"] = registration["gender"]
         for m in await tx.rows("SELECT * FROM memberships"):
             if m["player"] in by_id:
                 by_id[m["player"]]["groups"].append(m["group_id"])

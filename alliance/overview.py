@@ -3,22 +3,23 @@
 from dataclasses import dataclass
 
 from .attendance import event_players
+from .player_profile import GENDERS
 
 
 @dataclass
 class Turnout:
-    full: list[str]
-    limited: list[str]
+    attending_by_gender: dict[str, list[str]]
+    limited: int
     declined: list[str]
     unanswered: list[str]
 
     @property
     def attending(self):
-        return len(self.full) + len(self.limited)
+        return sum(len(names) for names in self.attending_by_gender.values())
 
     def summary(self):
         return (
-            f"{self.attending} attending ({len(self.limited)} limited), "
+            f"{self.attending} attending ({self.limited} limited), "
             f"{len(self.declined)} unavailable, {len(self.unanswered)} unanswered"
         )
 
@@ -30,14 +31,20 @@ def attendance_rows(data, event):
 
 
 def turnout(data, event):
-    result = Turnout([], [], [], [])
-    groups = {
-        "yes": result.full,
-        "limited": result.limited,
-        "no": result.declined,
-        "": result.unanswered,
-    }
+    attending = {gender: [] for gender in (*GENDERS, "Unspecified")}
+    result = Turnout(attending, 0, [], [])
     for p, reply in attendance_rows(data, event):
-        status = reply.get("answer") or ""
-        groups[status].append(p["name"])
+        status = reply.get("answer")
+        name = p["name"]
+        if status in ("yes", "limited"):
+            gender = p.get("gender")
+            if status == "limited":
+                result.limited += 1
+                remark = " ".join((reply.get("remark") or "").split())
+                name += f" ({remark or 'limited'})"
+            attending.get(gender, attending["Unspecified"]).append(name)
+        elif status == "no":
+            result.declined.append(name)
+        else:
+            result.unanswered.append(name)
     return result

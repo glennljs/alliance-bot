@@ -71,6 +71,9 @@ export function Detail({
         <MapPin size={16} />
         {e.location}
       </p>
+      {e.description && (
+        <p className="whitespace-pre-wrap wrap-anywhere">{e.description}</p>
+      )}
       {e.cancelled ? (
         <b>Cancelled</b>
       ) : (
@@ -284,6 +287,14 @@ export function Editor({
           maxLength={60}
           required
           defaultValue={e?.location}
+        />
+      </label>
+      <label>
+        Description (optional)
+        <textarea
+          name="description"
+          maxLength={500}
+          defaultValue={e?.description}
         />
       </label>
       <button className="primary">Save event</button>

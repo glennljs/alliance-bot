@@ -2,6 +2,8 @@
 
 One FastAPI process serves a private Telegram bot and a mobile Mini App from the same SQLite database. Use a dedicated development bot and synthetic players. Keep the spreadsheet authoritative until planners validate the matrix and the access and recovery checks pass. No production rollout, group integration, imports, automatic reminders, payments or expenses.
 
+See the [project roadmap](ROADMAP.md) for the highest-priority work and remaining backlog.
+
 ## Architecture
 
 One team shares a calendar, roster and set of RSVPs. The Mini App and bot read the same role-scoped snapshot. Both use the same attendance and roster commands for changes.
@@ -91,15 +93,23 @@ The only static mount is `/app/` from web/dist. The [Telegram launch signature](
 
 ## Verify the beta
 
-1. Send /start privately and use the menu. Confirm the owner identity under Roster matches chat. A second user starts pending. An unsigned webhook, stale launch or tampered identity must fail. Restart the process with a queued update and check for one resulting write.
-2. Verify the pending user's numeric ID before approving them under **Roster → Player → Access → Approved member**. Change active status, gender or display name. Add groups under Manage groups, choose a team default grouping, assign players, and try the matrix filters. Only the owner can grant or remove admin privileges. Suspension blocks team access. Inactive players keep their access.
-3. Create, edit and cancel events under Events. Event starts are unique local minute values, including cancelled events. For a replacement at a reserved time, edit the original before cancelling or choose another time. RSVP via Your RSVP or /events. Yes and 0.5 each count once. Limited participants are flagged. No and unanswered remain separate. Clearing removes times and remarks. For manual chat details, use the versioned /rsvp example displayed by an event, replacing the answer with yes, no or 0.5, the times with HH:MM or a dash, and the final text with a public remark. This replaces the whole RSVP. Buttons preserve remarks unless clearing. Change a record on another device before saving a stale form and confirm a conflict and reload. Verify refresh on return, every 15 seconds while visible, and after restarting.
+1. Send /start privately and use the menu. Confirm the owner identity under Roster matches chat. Have a second user register in chat. An unsigned webhook, stale launch or tampered identity must fail. Restart the process with a queued update and check for one resulting write.
+2. Open /admin in chat, choose **Registration requests**, and verify the applicant’s numeric ID before approving. In the Mini App, try changing active status, gender or display name in Roster. Add groups under Manage groups, choose a team default grouping, assign players, and try the matrix filters. Only the owner can grant or remove admin privileges. Suspension blocks team access. Inactive players keep their access.
+3. Create, edit and cancel events under Events. Event starts are unique local minute values, including cancelled events. For a replacement at a reserved time, edit the original before cancelling or choose another time. RSVP via Your RSVP or /events. Yes and 0.5 each count once. Limited participants are flagged. No and unanswered remain separate. Clearing removes times and remarks. To add times or a public remark in Telegram, copy the plain-text RSVP example from the event, edit the answer and details, and send it. Review the draft and tap Confirm to save. Limited (0.5) requires a remark. Tapping the Limited button prompts for one before saving and keeps existing arrival and departure times. Yes and No keep the existing remark. Change a record on another device before saving a stale form and confirm a conflict and reload. Verify refresh on return, every 15 seconds while visible, and after restarting.
 4. Open an event's Guest invitations, create a single-use code and privately share the displayed /join command with a test guest. They can also enter the code in the Mini App. Confirm the guest sees only that event, attendee names and their own details. Test a second redemption and revoke access. Check sticky names and dates, inline remarks, gender totals, group filters, theme changes and edits in Telegram on phone and desktop. Matrix totals follow filters. Your RSVP remains editable outside a filter. The matrix defaults to Everyone. Details and chat also include inactive members and invited guests.
 5. Send “hello” privately as an approved player. Expect a conversational reply with no attendance change. Check that /events still opens the manual menu.
 
 ## Private chat configuration
 
-Eligible private messages use natural-language chat by default. Supply `OPENROUTER_API_KEY` before starting the worker. Without a key, chat reports that it is unavailable and /events still works. The default model is `openai/gpt-6-luna`. Requests can incur charges. OpenRouter receives recent conversation text and permitted team data including names, groups, calendar details, attendance and requested remarks. Use synthetic data throughout.
+Use /start or /register to register in private chat. Enter your full name, select Male or Female, add optional aliases, and review the formatted name before submitting. /register shows the latest status and lets you resume editing. Reply directly to guided prompts and use /cancel to close an unfinished edit. The last submitted version stays in review until you resubmit. Applicants who submitted before gender was required must select it and resubmit before approval. Guests can still use /join CODE for single-event access.
+
+Admins open /admin to review submitted registrations, approve, request changes with a note, or decline. The bot sends the applicant the decision in chat. Review buttons apply only to the version shown. Approved aliases are available for player lookup in team chat. The attendance matrix uses the display name.
+
+The configured owner can open **/admin → Manage admins** to grant admin access to an approved member or return an admin to the member role. Review the name and Telegram ID, then tap **Confirm**.
+
+Approved members can use **/settings** in private chat to change their display name, aliases, or gender. Review the values in the draft and tap **Save changes**. The bot replies with the saved profile. Team admins can use **/admin → Manage players** and search by name, alias, or Telegram ID to edit a profile. Admin edits are logged and the player is notified privately. Admins can also edit profiles in the Mini App under **Roster**.
+
+Eligible private messages use natural-language chat by default. Supply `OPENROUTER_API_KEY` before starting the worker. Without a key, chat reports that it is unavailable and /events still works. The default model is `openai/gpt-6-luna`. Requests can incur charges. OpenRouter receives recent conversation text and permitted team data including names, approved aliases, groups, calendar details, attendance and requested remarks. Use synthetic data throughout.
 
 The app keeps up to three recent exchanges and a pending preview per player, expiring after 15 minutes of inactivity. Review every proposed change and every recipient. Only the latest Confirm button applies a chat draft. A change to the visible snapshot can invalidate it. Processing a new free-text message disables the previous buttons before the model call. If a correction fails or prompts a clarification, repeat the correction or ask to review the draft again. Check the dates, status, times and recipients on the new preview before confirming.
 
@@ -130,7 +140,7 @@ The Python suite covers identity, authorization, replay, restart, version confli
 
 ## Optional model evaluation
 
-The [catalogue](evaluation/catalogue.py) contains 240 stories. The default [runner](evaluation/mvp.py) adds 32 supplemental cases. Each conversation uses a disposable synthetic database. These runs call OpenRouter and can incur charges. Set both `OPENROUTER_API_KEY` and `OPENROUTER_MODEL`. No Telegram worker runs.
+The [catalogue](evaluation/catalogue.py) contains 240 stories. The default [runner](evaluation/mvp.py) adds 33 supplemental cases. Each conversation uses a disposable synthetic database. These runs call OpenRouter and can incur charges. Set both `OPENROUTER_API_KEY` and `OPENROUTER_MODEL`. No Telegram worker runs.
 
 ```sh
 run_dir=$(mktemp -d)
