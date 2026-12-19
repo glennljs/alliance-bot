@@ -4,6 +4,10 @@ import json
 from datetime import datetime
 
 
+def timestamp(tx, local):
+    return int(datetime.fromisoformat(local).replace(tzinfo=tx.cfg.zone).timestamp())
+
+
 def local_time(tx):
     return datetime.now(tx.cfg.zone).isoformat(timespec="minutes")
 

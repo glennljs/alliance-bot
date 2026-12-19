@@ -33,6 +33,14 @@ export type TeamEvent = {
   cancelled: number;
   version: number;
   attendees?: string[];
+  attendance_changes?: {
+    id: number;
+    player: number;
+    previous_answer: string;
+    answer: string;
+    changed_at: number;
+    seconds_before: number;
+  }[];
 };
 export type Reply = {
   event: number;

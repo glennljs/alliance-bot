@@ -93,10 +93,19 @@ try {
     );
     await page.locator(".date").first().click();
     await page.getByRole("dialog").getByText("Attending · 49").waitFor();
+    const report = page
+      .locator("dialog details")
+      .filter({ hasText: "Last-minute changes · 1 player" });
+    await report.getByText("45 min before", { exact: false }).waitFor();
+    assert.deepEqual(await report.locator(".status").allTextContents(), [
+      "Unanswered",
+      "0.5",
+    ]);
     await page.getByLabel("Close", { exact: true }).click();
     await page.getByRole("button", { name: "Events", exact: true }).click();
     await page.reload();
     await page.getByRole("heading", { name: "Events" }).waitFor();
+    await page.getByText("Last-minute changes · 1 player").waitFor();
     await page.getByRole("button", { name: "Matrix", exact: true }).click();
     if (width === 1440) {
       await page.getByLabel("Next month").click();
@@ -125,7 +134,14 @@ try {
       await close();
       await openInvites(0);
       await page.locator("dialog code").waitFor();
-      assert.equal(await page.locator("dialog details .line").count(), 1);
+      assert.equal(
+        await page
+          .locator("dialog details")
+          .filter({ hasText: "Guest invitations" })
+          .locator(".line")
+          .count(),
+        1,
+      );
       await close();
 
       // A refresh after another admin deletes the current filter must show all groups.

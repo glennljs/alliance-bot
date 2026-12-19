@@ -7,15 +7,11 @@ from datetime import datetime
 
 from .core import now, require
 from .drafts import event_name, when
-from .history import local_time
+from .history import local_time, timestamp
 
 
 async def settings(tx):
     return await tx.one("SELECT * FROM reminder_settings WHERE id=1")
-
-
-def timestamp(tx, local):
-    return int(datetime.fromisoformat(local).replace(tzinfo=tx.cfg.zone).timestamp())
 
 
 async def recipients(tx, event, audience, roster=None, player=None):

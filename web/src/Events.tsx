@@ -13,6 +13,57 @@ import {
 } from "./core";
 import { Badge, Name, note } from "./Matrix";
 
+function changeSummary(e: TeamEvent) {
+  const count = new Set(e.attendance_changes?.map((c) => c.player)).size;
+  return `Last-minute changes · ${count} player${count === 1 ? "" : "s"}`;
+}
+
+function leadTime(seconds: number) {
+  if (seconds < 60) return `${seconds} sec before`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return [hours && `${hours} hr`, minutes && `${minutes} min`, "before"]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function ChangeReport({
+  data,
+  event,
+}: {
+  data: Props["data"];
+  event: TeamEvent;
+}) {
+  if (!event.attendance_changes?.length) return null;
+  const names = new Map(data.players.map((p) => [p.id, p.name]));
+  const time = new Intl.DateTimeFormat("en-GB", {
+    timeZone: data.timezone,
+    dateStyle: "medium",
+    timeStyle: "medium",
+  });
+  return (
+    <details open>
+      <summary>{changeSummary(event)}</summary>
+      {event.attendance_changes.map((c) => (
+        <div className="line flex-wrap" key={c.id}>
+          <div>
+            <b>{names.get(c.player) ?? `Player #${c.player}`}</b>
+            <small>
+              {leadTime(c.seconds_before)} · {time.format(c.changed_at * 1000)}
+            </small>
+          </div>
+          <span className="flex items-center gap-1">
+            <span className={"status " + c.previous_answer}>
+              {labels[c.previous_answer]}
+            </span>
+            →<span className={"status " + c.answer}>{labels[c.answer]}</span>
+          </span>
+        </div>
+      ))}
+    </details>
+  );
+}
+
 export function Events({ data: d, open }: Props) {
   const get = lookup(d);
   return (
@@ -36,6 +87,9 @@ export function Events({ data: d, open }: Props) {
             <small>
               {eventTime(e)} · {e.location}
             </small>
+            {d.role === "admin" && !!e.attendance_changes?.length && (
+              <small>{changeSummary(e)}</small>
+            )}
           </span>
           {e.cancelled ? "Cancelled" : <Badge reply={get(e)} />}
           <ChevronRight />
@@ -128,6 +182,7 @@ export function Detail({
             ))}
         </details>
       )}
+      {admin && <ChangeReport data={d} event={e} />}
       <h3>Attending · {e.attendees?.length ?? attending.length}</h3>
       {e.attendees ? (
         e.attendees.map((name, i) => <p key={i}>{name}</p>)

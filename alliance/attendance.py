@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints, TypeAdapter, model_validator
 
 from .core import allowed, now, require
-from .history import attach_history, freeze_due, local_time
+from .history import attach_history, freeze_due, local_time, timestamp
 from .roster import (
     Command,
     Group,
@@ -109,9 +109,10 @@ async def check_event(tx, p, c):
     require(not event["cancelled"], "Event cancelled", 409)
     if isinstance(c, Reply):
         old = await tx.one(
-            "SELECT version FROM rsvps WHERE event=? AND player=?", eid, p["id"]
+            "SELECT version,answer FROM rsvps WHERE event=? AND player=?", eid, p["id"]
         )
         current(old or {"version": 0}, c.version)
+        event["previous_answer"] = old["answer"] if old else ""
     return event
 
 
@@ -121,6 +122,21 @@ async def apply(tx, p, c):
     previous = await check_event(tx, p, c)
     if isinstance(c, Reply):
         eid = c.event
+        before = previous["previous_answer"]
+        kickoff = timestamp(tx, previous["start"])
+        changed_at = now()
+        if before != c.answer and kickoff - 86400 <= changed_at < kickoff:
+            await tx.run(
+                """INSERT INTO attendance_changes
+                   (event,player,previous_answer,answer,changed_at,kickoff)
+                   VALUES(?,?,?,?,?,?)""",
+                eid,
+                p["id"],
+                before,
+                c.answer,
+                changed_at,
+                kickoff,
+            )
         await tx.run(
             """INSERT INTO rsvps VALUES(?,?,?,?,?,?,?)
             ON CONFLICT(event,player) DO UPDATE SET answer=excluded.answer,arrival=excluded.arrival,
@@ -183,6 +199,11 @@ async def apply(tx, p, c):
                 )
             ).lastrowid
         if not c.id or previous["start"] != c.start:
+            if c.id:
+                await tx.run(
+                    "UPDATE attendance_changes SET archived=1 WHERE event=? AND archived=0",
+                    eid,
+                )
             await tx.run("UPDATE events SET scheduled_at=? WHERE id=?", now(), eid)
             await tx.run("DELETE FROM event_rosters WHERE event=?", eid)
             if c.start <= local_time(tx):
@@ -239,7 +260,9 @@ async def snapshot(tx, p):
         for row in players:
             aliases = json.loads(row.pop("aliases"))
             row.update(groups=[], events=[])
-            if row["role"] in ("member", "admin") or (admin and row["role"] == "suspended"):
+            if row["role"] in ("member", "admin") or (
+                admin and row["role"] == "suspended"
+            ):
                 row["aliases"] = aliases
         for registration in await tx.rows(
             "SELECT player,name,gender FROM registrations WHERE status='submitted'"
@@ -309,4 +332,14 @@ async def snapshot(tx, p):
             )
             if reply:
                 data["replies"].append(reply)
+    if admin:
+        events = {e["id"]: e for e in data["events"]}
+        for change in await tx.rows(
+            """SELECT id,event,player,previous_answer,answer,changed_at,
+                      kickoff-changed_at AS seconds_before
+               FROM attendance_changes WHERE archived=0
+               ORDER BY event,changed_at DESC,id DESC"""
+        ):
+            event = events[change.pop("event")]
+            event.setdefault("attendance_changes", []).append(change)
     return data

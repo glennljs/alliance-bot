@@ -1,7 +1,10 @@
 """Private chat. The model can request visible data and prepare drafts only."""
 
 import json
+from collections import Counter
 from datetime import datetime, timedelta
+from typing import Literal
+from zoneinfo import ZoneInfo
 
 import httpx
 from pydantic import Field, ValidationError
@@ -11,12 +14,15 @@ from .drafts import (
     CONFIRM_HINT,
     DISCARDED,
     EVENT_TOOLS,
+    RSVP_LABELS,
     Notice,
     Team,
     Vote,
     build,
     calendar,
     entry,
+    event_name,
+    when,
 )
 from .overview import attendance_rows
 from .roster import Command
@@ -36,6 +42,7 @@ Default to the next Training only for a single question or RSVP that gives no ev
 General outstanding replies span all upcoming events. Include unanswered events in personal overviews.
 
 Attendance
+For questions about who changed attendance, pulled out, joined late or switched multiple times, only admins can see last-minute RSVP history. For other roles say only admins can review it. Never infer changes from current answers or earlier messages. For an admin, resolve the event as usual and call read_attendance_changes alone, even if the event is more than 24 hours away or already over. For example, “Who changed attendance for tomorrow’s training?” uses filter all. Distinguish late sign-ups from arriving late. This is a read-only question, never a request to change an RSVP.
 Use supplied totals. Full Yes and limited (0.5) count as attending or confirmed unless full-only or weighted counts are requested. Break down ambiguous Yes counts. Distinguish declined, unanswered, absent from roster and inaccessible.
 For a member or admin asking who is coming, give the event and total attending, then group the names under Male Attending (count), Female Attending (count), and Unspecified Attending (count). Use the gender on each event attendance row. Omit empty groups. Include both Yes and Limited attendees together within each gender, unless asked for a different grouping. Use read_team if the event's attendance rows are missing.
 When reporting named attendees, show a limited RSVP as “Name (their saved remark)”. For member or admin requests, use read_team with notes=true for the relevant events if you haven't retrieved their remarks yet. Use “Name (limited)” when an older RSVP has no remark. In attendance lists, keep other attendees' names plain unless the user asks for more detail. Guests' named attendance lists contain names only.
@@ -54,6 +61,11 @@ Help
 Admins can use /remind or draft_notice to chase unanswered RSVPs. Default reminders to private, use channel=group only for an explicit Telegram group post. A named roster group filters the audience. Notify attendees with an event update in the announcement group. Ask which event if unclear.
 Admins manage events, groups, registrations, invitations and notices. When an admin asks about pending registration requests, call read_registration_requests and answer with the count and applicant names. If the queue is empty, say there are no registration requests awaiting review. For members or guests asking about the queue, explain that a team admin can check it.
 /register starts registration in chat. Members use /settings to change their display name, aliases or gender. Admins use /admin → Registration requests to review individual applications. /admin also opens Manage players. Guests use /join CODE. /events offers direct RSVP buttons. Open Alliance opens the attendance matrix. Members can see remarks. Private conversations and expenses are inaccessible."""
+
+
+class ChangeLookup(Command):
+    entry: int = Field(ge=1)
+    filter: Literal["all", "withdrawals", "joins", "repeated"] = "all"
 
 
 class Lookup(Command):
@@ -106,6 +118,11 @@ def tools(role, pending):
     if role == "admin":
         options.extend(
             [
+                function(
+                    "read_attendance_changes",
+                    "Show one event’s last-minute RSVP history. Use withdrawals for pullouts, joins for new attendees, repeated for players who changed multiple times, or all for every change.",
+                    ChangeLookup.model_json_schema(),
+                ),
                 function(
                     "read_registration_requests",
                     "List applicants with submitted registration requests awaiting admin review. Returns the count and applicant names.",
@@ -301,6 +318,66 @@ def context(data, local):
     return ctx
 
 
+def change_report(data, local, lookup):
+    require(allowed(data, "manage"))
+    event = entry(calendar(data), lookup.entry)
+    require(not event["cancelled"], "Event cancelled")
+    zone = ZoneInfo(data["timezone"])
+    kickoff = datetime.fromisoformat(event["start"]).replace(tzinfo=zone).timestamp()
+    current = datetime.fromisoformat(local).replace(tzinfo=zone).timestamp()
+    title = event_name(event)
+    if current < kickoff - 86400:
+        opens = datetime.fromtimestamp(kickoff - 86400, zone).isoformat()
+        return (
+            f"We only track RSVP changes in the 24 hours before an event. "
+            f"For {title}, tracking starts on {when(opens)}."
+        )
+
+    changes = event.get("attendance_changes", [])
+    counts = Counter(c["player"] for c in changes)
+    attending = {"yes", "limited"}
+    if lookup.filter == "withdrawals":
+        changes = [
+            c
+            for c in changes
+            if c["previous_answer"] in attending and c["answer"] not in attending
+        ]
+    elif lookup.filter == "joins":
+        changes = [
+            c
+            for c in changes
+            if c["previous_answer"] not in attending and c["answer"] in attending
+        ]
+    elif lookup.filter == "repeated":
+        changes = [c for c in changes if counts[c["player"]] > 1]
+
+    label = {
+        "all": "last-minute RSVP changes",
+        "withdrawals": "last-minute withdrawals",
+        "joins": "last-minute sign-ups",
+        "repeated": "players with multiple last-minute RSVP changes",
+    }[lookup.filter]
+    if not changes:
+        yet = " yet" if current < kickoff else ""
+        return f"There are no {label} recorded for {title}{yet}."
+
+    names = {p["id"]: p["name"] for p in data["players"]}
+    total = len({c["player"] for c in changes})
+    heading = label[0].upper() + label[1:]
+    lines = [title, f"{heading} · {total} {'player' if total == 1 else 'players'}"]
+    for change in changes:
+        name = " ".join(names[change["player"]].split())
+        before = RSVP_LABELS[change["previous_answer"]]
+        after = RSVP_LABELS[change["answer"]]
+        at = datetime.fromtimestamp(change["changed_at"], zone).isoformat()
+        line = f"{name} · {before} → {after} · {when(at)}"
+        if len("\n".join(lines)) + len(line) > 3800:
+            lines.append("See the full list in the Mini App under Events.")
+            break
+        lines.append(line)
+    return "\n".join(lines)
+
+
 async def turn(data, local, question, history, pending, send):
     ctx = context(data, local)
     if pending:
@@ -335,6 +412,10 @@ async def turn(data, local, question, history, pending, send):
             require(name in permitted)
             args = json.loads(fn["arguments"])
             require(isinstance(args, dict))
+            if name == "read_attendance_changes":
+                require(len(calls) == 1, "Which event should I check first?")
+                report = change_report(data, local, ChangeLookup.model_validate(args))
+                return report, dict(pending, paused=True) if pending else None
             if name in ("read_team", "read_registration_requests"):
                 if name == "read_team":
                     lookup = Lookup.model_validate(args)

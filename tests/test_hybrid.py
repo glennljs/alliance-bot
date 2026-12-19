@@ -373,7 +373,10 @@ async def test_hybrid_context_and_followup(team):
     assert "telegram_id" not in json.dumps(ctx)
     assert "bringing cones" not in json.dumps(ctx)
     assert "location" not in ctx["calendar"][1]
-    assert next(p for p in ctx["calendar"][0]["players"] if p.get("you"))["gender"] == "Female"
+    assert (
+        next(p for p in ctx["calendar"][0]["players"] if p.get("you"))["gender"]
+        == "Female"
+    )
 
     async def send(messages, options):
         if messages[-1]["role"] == "tool":
@@ -626,7 +629,9 @@ def test_preview_includes_derived_changes(team):
         "draft_event_edits",
         [dict(entry=1, start="2031-01-01T10:00")],
     )
-    assert "Start · Tuesday 1 Jan 2030 10am → Wednesday 1 Jan 2031 10am" in plan["preview"]
+    assert (
+        "Start · Tuesday 1 Jan 2030 10am → Wednesday 1 Jan 2031 10am" in plan["preview"]
+    )
     team["replies"].append(
         dict(
             event=team["events"][0]["id"],
@@ -902,3 +907,106 @@ def test_membership_batch_validation(team):
     team["role"] = "member"
     with pytest.raises(hybrid.Problem, match="Access denied"):
         plan(add, dict(add, person="Player 22"))
+
+
+async def test_last_minute_button_and_confirmation(api, chat, monkeypatch):
+    from alliance import attendance
+
+    owner, event, send = chat
+    start = int(datetime(2030, 1, 1, 10, tzinfo=api.db.cfg.zone).timestamp())
+    monkeypatch.setattr(attendance, "now", lambda: start - 60)
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE reminder_settings SET mode='off'")
+    await send(f"vote:{event}:1:0:yes", True)
+    draft = await send("no")
+    assert len((await state(api, owner)).json()["events"][0]["attendance_changes"]) == 1
+    await send(draft["buttons"][0][0][1], True)
+    changes = (await state(api, owner)).json()["events"][0]["attendance_changes"]
+    assert [(c["previous_answer"], c["answer"]) for c in changes] == [
+        ("yes", "no"),
+        ("", "yes"),
+    ]
+
+
+async def test_change_query_in_private_chat(api, chat, monkeypatch):
+    from alliance import attendance
+    from alliance import chat as telegram
+
+    owner, event, send = chat
+    query = "Who changed attendance for tomorrow’s training?"
+    start = int(datetime(2030, 1, 1, 10, tzinfo=api.db.cfg.zone).timestamp())
+    local = "2029-12-31T09:59"
+    monkeypatch.setattr(telegram, "local_time", lambda tx: local)
+    monkeypatch.setattr(attendance, "now", lambda: start - 86400)
+
+    async def complete(cfg, messages, options):
+        assert messages[-1]["content"] == query
+        assert "attendance_changes" not in messages[1]["content"]
+        fn = dict(name="read_attendance_changes", arguments='{"entry":1}')
+        return dict(tool_calls=[dict(id="changes", function=fn)])
+
+    monkeypatch.setattr(hybrid, "complete", complete)
+    early = await send(query)
+    assert "only track RSVP changes in the 24 hours before" in early["text"]
+    assert "tracking starts on Monday 31 Dec 10am" in early["text"]
+    local = "2029-12-31T10:00"
+    assert "no last-minute RSVP changes recorded" in (await send(query))["text"]
+    for version, answer in enumerate(["yes", "no", "yes"]):
+        result = await act(
+            api,
+            owner,
+            "reply",
+            event=event,
+            event_version=1,
+            version=version,
+            answer=answer,
+        )
+        assert result.is_success
+    reply = await send(query)
+    assert not reply["buttons"]
+    assert reply["text"].splitlines()[1:] == [
+        "Last-minute RSVP changes · 1 player",
+        "Player 11 · No → Yes · Monday 31 Dec 10am",
+        "Player 11 · Yes → No · Monday 31 Dec 10am",
+        "Player 11 · Unanswered → Yes · Monday 31 Dec 10am",
+    ]
+    for tg in (22, 33):
+        user = await login(api, tg)
+        if tg == 22:
+            async with api.db.transaction() as tx:
+                await tx.run("UPDATE players SET role='member' WHERE tg=22")
+        else:
+            invite = await act(api, owner, "invite", event=event, version=1)
+            await act(api, user, "redeem", code=invite.json()["code"])
+        denied = await send(query, tg=tg)
+        assert denied["text"] == "Please ask a team admin for help with that request."
+
+
+async def test_change_query_filters_after_kickoff(team):
+    event = team["events"][0]
+    event["attendance_changes"] = [
+        dict(player=player, previous_answer=before, answer=after, changed_at=1893456000)
+        for player, before, after in [
+            (1, "limited", ""),
+            (1, "yes", "limited"),
+            (1, "no", "yes"),
+            (2, "", "limited"),
+            (3, "", "no"),
+        ]
+    ]
+
+    def report(kind):
+        lookup = hybrid.ChangeLookup(entry=1, filter=kind)
+        return hybrid.change_report(team, "2030-01-01T11:00", lookup).splitlines()[2:]
+
+    assert len(report("withdrawals")) == 1
+    assert "Limited (0.5) → Unanswered" in report("withdrawals")[0]
+    assert len(report("joins")) == 2
+    assert len(report("repeated")) == 3
+    for role in ["guest", "member"]:
+        team["role"] = role
+        assert "read_attendance_changes" not in [
+            tool["function"]["name"] for tool in hybrid.tools(role, None)
+        ]
+        with pytest.raises(hybrid.Problem):
+            report("all")
