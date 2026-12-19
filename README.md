@@ -47,6 +47,84 @@ flowchart LR
 
 **Review the preview carefully.** The model can omit a date, assume the wrong event or infer a change from Yes to Limited when given only arrival and departure times. Validation checks the proposed fields. It cannot detect every difference between those fields and the original request.
 
+## Single-host Docker deployment
+
+Install [Docker Desktop](https://docs.docker.com/get-started/get-docker/) or Docker Engine with the Compose v2 plugin and start Docker. Run these commands from the repository root. The image builds the Mini App and includes the API, bot workers and Alembic. Keep one replica and one Uvicorn worker.
+
+```sh
+docker compose version
+umask 077
+cp -n .env.example .env
+```
+
+Follow steps 1–4 of [Local connection and webhook](#local-connection-and-webhook) to fill in the Telegram credentials, owner ID and public HTTPS origin. Use a host reverse proxy or ngrok pointing at 127.0.0.1:8000. Skip the local Uvicorn command. Stop any other instance using the same bot before starting Compose.
+
+Compose overrides the local DATABASE_URL with `sqlite+aiosqlite:////data/alliance.sqlite` in the project’s `alliance-data` volume. **To import existing data, restore before the first startup** using the instructions below. Otherwise startup creates an empty database and runs migrations.
+
+```sh
+docker compose config -q
+docker compose up -d --build
+docker compose ps
+docker compose logs -f
+```
+
+Exit the log viewer with Ctrl-C. For a synthetic beta only, run `docker compose exec alliance python -m alliance.cli seed` once on an empty database before signing in. Verify health and the Mini App, then register the webhook explicitly once HTTPS is reachable.
+
+```sh
+curl -fsS http://127.0.0.1:8000/healthz
+curl -fsS http://127.0.0.1:8000/app/ >/dev/null
+curl -i -X POST http://127.0.0.1:8000/telegram/webhook  # expect 403
+docker compose exec alliance python -m alliance.cli setup
+```
+
+For upgrades, back up first, stop the service with `docker compose stop`, update the checkout and repeat `docker compose up -d --build`. Recreate with `docker compose up -d --force-recreate` after editing .env and repeat setup after origin or secret changes. For restart loops, check `docker compose logs --tail 100 alliance` for migration failures, missing settings or volume permissions (UID 10001). Check for port conflicts if binding fails. Keep the same Compose project name to reuse the volume. `docker compose down` preserves it. **Adding `-v` deletes the volume.**
+
+### Docker backups and local database import
+
+Build the image before running one-off commands. Generate a private key once, or reuse your existing key. Keep it separate from the encrypted off-site archives. The examples use a private local staging directory.
+
+```sh
+docker compose build
+umask 077
+mkdir -p "$HOME/.config/alliance" backups
+KEY="$HOME/.config/alliance/backup.key"
+ARCHIVE="$PWD/backups/alliance-$(date +%Y%m%d-%H%M%S).enc"
+(set -C; docker compose run --rm -T alliance sh -ec 'python -m alliance.cli key /tmp/key && cat /tmp/key' > "$KEY")
+```
+
+Choose one source. For the running Docker database, stream the key into a temporary container and save its encrypted SQLite snapshot. Check the command succeeded and the archive is nonempty before copying it off-site.
+
+```sh
+(set -C; docker compose run --rm -T alliance sh -ec '
+  umask 077
+  cat > /tmp/key
+  python -m alliance.cli backup /tmp/key /tmp/archive
+  cat /tmp/archive
+' < "$KEY" > "$ARCHIVE")
+```
+
+For a local import instead, stop the local worker and use the existing host installation with uv. This takes a consistent snapshot and leaves the original file in place.
+
+```sh
+DATABASE_URL="sqlite+aiosqlite:///$PWD/alliance.sqlite" uv run python -m alliance.cli backup "$KEY" "$ARCHIVE"
+```
+
+To restore either archive, stop all workers and use an empty volume. For recovery into a new volume, export a fresh `COMPOSE_PROJECT_NAME` before building and keep it set for subsequent commands. Preserve the old volume. Set KEY and ARCHIVE to the matching files. The restore checks integrity and foreign keys and refuses to overwrite a database.
+
+```sh
+docker compose stop
+docker compose build
+tar --format=ustar -cf - -C "$(dirname "$KEY")" "$(basename "$KEY")" -C "$(dirname "$ARCHIVE")" "$(basename "$ARCHIVE")" |
+  docker compose run --rm -T alliance sh -ec '
+    umask 077
+    tar -xf - -C /tmp
+    python -m alliance.cli restore "/tmp/$1" "/tmp/$2" /data/alliance.sqlite
+  ' sh "$(basename "$KEY")" "$(basename "$ARCHIVE")"
+docker compose run --rm alliance alembic upgrade head
+```
+
+Check the restored player count and review pending deliveries, reminders and sessions before starting the service. Keep the same owner ID. Follow the startup and webhook steps above.
+
 ## Install and prepare an isolated beta
 
 Use Python 3.12+ with uv and Node 24 with npm. Run commands from the repository root on the machine holding SQLite. On macOS with Homebrew, install missing tools with `brew install uv node@24` and `brew install --cask ngrok`. Use a private local disk, outside any served or shared folder.

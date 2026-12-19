@@ -1,0 +1,16 @@
+# Only send build inputs to Docker.
+**
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!alliance/*.py
+!migrations/env.py
+!migrations/versions/*.py
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/vite.config.ts
+!web/index.html
+!web/src/*.ts
+!web/src/*.tsx
+!web/src/*.css
