@@ -2,7 +2,6 @@
 
 import json
 import secrets
-from datetime import datetime
 
 from .attendance import apply, parse, snapshot
 from .core import allowed, digest, now, require
@@ -15,6 +14,7 @@ from .drafts import (
     when,
 )
 from .history import local_time
+from .reminders import queue_notice
 
 TTL = 900
 STALE_DRAFT = "This draft has expired or been replaced. Send your request again and I’ll prepare a fresh one."
@@ -98,6 +98,13 @@ async def remember(tx, p, context, question, response):
     buttons = []
     if token:
         buttons = [[("Confirm", f"confirm:{token}"), ("Discard", f"discard:{token}")]]
+        cmd = pending["actions"][0]
+        if cmd["kind"] == "remind":
+            label = (
+                "group message" if cmd["channel"] == "private" else "private messages"
+            )
+            buttons.append([(f"Change to {label}", f"rem:switch:{token}")])
+            buttons.append([("Back to events", f"rem:back:{token}")])
     return (
         text,
         buttons,
@@ -107,56 +114,6 @@ async def remember(tx, p, context, question, response):
             token=token,
         ),
     )
-
-
-async def queue_notice(tx, p, data, cmd, event):
-    from .chat import access_stamp
-
-    remind = cmd["kind"] == "remind"
-    guard = dict(
-        event=cmd["event"],
-        admin=p["id"],
-        version=cmd["version"],
-        group=cmd["group"],
-        remind=remind,
-    )
-    due = now()
-    if cmd["send_at"]:
-        require(
-            cmd["send_at"] > local_time(tx),
-            "That send time has passed. Ask me to schedule it for a new time.",
-        )
-        due = int(
-            datetime.fromisoformat(cmd["send_at"])
-            .replace(tzinfo=tx.cfg.zone)
-            .timestamp()
-        )
-    text = (
-        f"Quick reminder to RSVP for {event_name(event)}."
-        if remind
-        else f"Here are the latest details for {event_name(event)}."
-    )
-    text += f"\nVenue: {event['location']}"
-    if event["end"]:
-        text += "\nEnds " + when(event["end"])
-    text += "\nTap View event to " + ("reply." if remind else "see the RSVP options.")
-    by_id = {person["id"]: person for person in data["players"]}
-    for target in cmd["targets"]:
-        tg = by_id[target]["telegram_id"]
-        body = dict(
-            text=text,
-            buttons=[[("View event", f"notice:{event['id']}")]],
-            callback=None,
-            notice=guard,
-            access=await access_stamp(tx, tg),
-        )
-        await tx.run(
-            "INSERT INTO deliveries(tg,body,due) VALUES(?,?,?)",
-            tg,
-            json.dumps(body),
-            due,
-        )
-    await tx.audit(p, cmd["kind"], event["id"])
 
 
 def rsvp_receipt(event, answer):
@@ -221,6 +178,9 @@ def confirmation(data, events, actions):
         return f"I’ve revoked {name}’s invitation to {event_name(events[invite['event']])}."
     if kind in ("remind", "notify"):
         description = "RSVP reminder" if kind == "remind" else "event update"
+        if cmd["channel"] == "group":
+            timing = f" for {when(cmd['send_at'])}" if cmd["send_at"] else ""
+            return f"The {description} is queued{timing} for the announcement group."
         recipients = len(cmd["targets"])
         people = "person" if recipients == 1 else "people"
         if cmd["send_at"]:

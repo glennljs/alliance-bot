@@ -126,7 +126,7 @@ async def telegram(action):
             await bot.set_webhook(
                 url=url,
                 secret_token=cfg.telegram_webhook_secret,
-                allowed_updates=["message", "callback_query"],
+                allowed_updates=["message", "callback_query", "my_chat_member"],
                 drop_pending_updates=False,
             )
             await bot.set_chat_menu_button(

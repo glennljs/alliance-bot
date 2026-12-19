@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, TypeAdapter, model_validator
 
-from .core import allowed, require
+from .core import allowed, now, require
 from .history import attach_history, freeze_due, local_time
 from .roster import (
     Command,
@@ -183,6 +183,7 @@ async def apply(tx, p, c):
                 )
             ).lastrowid
         if not c.id or previous["start"] != c.start:
+            await tx.run("UPDATE events SET scheduled_at=? WHERE id=?", now(), eid)
             await tx.run("DELETE FROM event_rosters WHERE event=?", eid)
             if c.start <= local_time(tx):
                 await tx.run("INSERT INTO event_rosters VALUES(?,NULL,1)", eid)
@@ -217,6 +218,10 @@ async def snapshot(tx, p):
         replies=[],
         invites=[],
     )
+    if admin:
+        data["announcement"] = await tx.one(
+            "SELECT title,connected,generation FROM reminder_settings WHERE id=1"
+        )
     if team:
         data["settings"] = await tx.one(
             "SELECT grouping,version FROM settings WHERE id=1"

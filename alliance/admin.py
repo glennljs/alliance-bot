@@ -52,7 +52,12 @@ async def handle(tx, actor, msg, text):
     )
     owner = actor["tg"] == tx.cfg.owner_telegram_id
     if action == "menu":
-        rows = [REGISTRATION_REQUESTS, [MANAGE_PLAYERS]]
+        rows = [
+            REGISTRATION_REQUESTS, [MANAGE_PLAYERS],
+            [("Announcement group", "rem:group")],
+            [("Reminder settings", "rem:settings")],
+            [("Reminder history", "rem:history")],
+        ]
         if owner:
             rows.append(MANAGE_ADMINS)
         return "Alliance admin", rows

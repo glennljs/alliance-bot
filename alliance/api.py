@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from .attendance import apply, parse, snapshot
 from .chat import deliver_one, extract, process_one, worker
 from .core import DB, Problem, Settings, require
+from .reminders import scheduler
 
 
 async def body(request):
@@ -32,6 +33,7 @@ def create_app(cfg=None, workers=True):
         if workers:
             bot = Bot(db.cfg.telegram_bot_token)
             tasks = [
+                asyncio.create_task(scheduler(db)),
                 asyncio.create_task(worker(process_one, db, bot)),
                 asyncio.create_task(worker(deliver_one, db, bot)),
             ]

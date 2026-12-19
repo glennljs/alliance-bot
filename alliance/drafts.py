@@ -76,6 +76,7 @@ class Notice(Command):
     action: Literal["remind", "notify"]
     entry: int
     audience: Literal["everyone", "group"]
+    channel: Literal["private", "group"] | None = None
     group: Label | None = None
     send_at: str | None = Field(
         default=None, pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$"
@@ -441,10 +442,22 @@ def team(data, events, item, local):
         require(
             local < item.send_at < e["start"], "Choose a future time before the event."
         )
+    channel = item.channel or ("group" if action == "notify" else "private")
+    require(
+        action != "notify" or channel == "group",
+        "Event updates go to the announcement group.",
+    )
+    destination = data.get("announcement") or {}
+    if channel == "group":
+        require(
+            destination.get("connected"),
+            "Ask the owner to link an announcement group in /admin first.",
+        )
     targets = [
         p
         for p, r in attendance_rows(data, e)
-        if (not gid or gid in p["groups"])
+        if p["telegram_id"] > 0
+        and (not gid or gid in p["groups"])
         and (
             not r.get("answer")
             if action == "remind"
@@ -455,17 +468,26 @@ def team(data, events, item, local):
         targets,
         "Nobody in that audience needs this message. Try another group or event.",
     )
-    description = "an RSVP reminder" if action == "remind" else "an event update"
+    description = "RSVP reminder" if action == "remind" else "Event update"
     recipients = "awaiting an RSVP" if action == "remind" else "attending"
     send_time = when(item.send_at) if item.send_at else "after you confirm"
     people = "person" if len(targets) == 1 else "people"
     line = (
-        f"I can send {description} for {label(e)}.\n"
-        f"Send {send_time} to {len(targets)} {people} ({audience}, {recipients}): "
-        + ", ".join(p["name"] for p in targets)
+        f"{description} · {label(e)}\n"
+        f"{audience} · {len(targets)} {people} {recipients}\n"
     )
+    if channel == "group":
+        line += f"Post once to {destination['title']} {send_time}. Everyone in the Telegram group can read it."
+    else:
+        line += f"Send private messages {send_time}."
+        names = ", ".join(p["name"] for p in targets)
+        if len(line) + len(names) < 3200:
+            line += "\n" + names
     return dict(
         kind=action,
+        channel=channel,
+        generation=destination.get("generation"),
+        roster_name=group["name"] if group else None,
         event=e["id"],
         version=e["version"],
         group=gid,

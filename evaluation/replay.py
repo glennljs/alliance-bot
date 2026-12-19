@@ -9,8 +9,8 @@ from pathlib import Path
 
 from alliance import conversation
 from alliance.attendance import snapshot
-from alliance.chat import still_eligible
 from alliance.core import DB, Problem
+from alliance.reminders import render
 
 from .fixture import config, prepare, seed
 from .mvp import AUDIENCES
@@ -61,15 +61,18 @@ async def effect(tx, actor, cmd):
         )
     elif kind in ("remind", "notify"):
         rows = await tx.rows("SELECT * FROM deliveries")
-        assert sorted(r["tg"] for r in rows) == sorted(
-            80000 + i for i in cmd["targets"]
+        expected = (
+            [-90000]
+            if cmd["channel"] == "group"
+            else [80000 + i for i in cmd["targets"]]
         )
+        assert sorted(r["tg"] for r in rows) == sorted(expected)
         for r in rows:
             guard = json.loads(r["body"])["notice"]
             assert guard["group"] == cmd["group"]
-            assert await still_eligible(tx, r["tg"], guard)
+            assert await render(tx, r["tg"], guard)
             await tx.run("UPDATE events SET cancelled=1 WHERE id=?", cmd["event"])
-            assert not await still_eligible(tx, r["tg"], guard)
+            assert not await render(tx, r["tg"], guard)
             await tx.run("UPDATE events SET cancelled=0 WHERE id=?", cmd["event"])
     else:
         raise AssertionError(kind)

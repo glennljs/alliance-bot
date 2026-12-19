@@ -378,7 +378,9 @@ async def test_owner_manages_admins_in_chat(api, telegram):
     delegated = await send(22, "/admin")
     assert button(delegated, "Registration requests")
     assert button(delegated, "Manage players")
-    assert len(delegated[1].inline_keyboard) == 2
+    for label in ("Announcement group", "Reminder settings", "Reminder history"):
+        assert button(delegated, label)
+    assert len(delegated[1].inline_keyboard) == 5
     assert (
         "Only the configured owner"
         in (await tap(send, 22, menu, "Manage admins"))[0]["text"]

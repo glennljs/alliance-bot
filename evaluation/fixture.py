@@ -51,6 +51,9 @@ def seed(folder):
                 "INSERT INTO events(id,start,title,location,cancelled,version) VALUES(?,?,?,?,?,1)",
                 EVENTS,
             )
+            conn.execute(
+                "UPDATE reminder_settings SET chat=-90000,title='Test team',connected=1"
+            )
             conn.execute("UPDATE events SET event_type='Scrim' WHERE id=93")
             conn.executemany(
                 "INSERT INTO players(id,tg,name,role) VALUES(?,?,?,?)",

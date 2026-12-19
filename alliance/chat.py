@@ -7,12 +7,25 @@ from datetime import datetime
 from typing import get_args
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramMigrateToChat,
+)
 from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
-from . import admin, conversation, hybrid, registration, settings
+from . import (
+    admin,
+    conversation,
+    hybrid,
+    registration,
+    reminder_menu,
+    reminders,
+    settings,
+)
 from .attendance import EventType, Reply, apply, check_event, snapshot
 from .core import Problem, allowed, now, require
 from .drafts import RSVP_LABELS, clock_time, event_name, when
@@ -35,6 +48,8 @@ CHAT_ERRORS = {
 
 
 def extract(update: Update, bot_id):
+    if group_msg := reminder_menu.group_update(update):
+        return group_msg
     callback = update.callback_query
     message = callback.message if callback else update.message
     sender = callback.from_user if callback else getattr(message, "from_user", None)
@@ -260,6 +275,9 @@ async def manual(tx, p, msg):
     if not msg["callback"] and text.startswith(("/start ", "/join ")):
         await apply(tx, p, Redeem(kind="redeem", code=text.split(maxsplit=1)[1]))
         return "You’re in! Open /events to see your event and RSVP.", []
+    reminder = await reminder_menu.handle(tx, p, msg, text)
+    if reminder is not None:
+        return reminder
     admin_response = await admin.handle(tx, p, msg, text)
     if admin_response is not None:
         return admin_response
@@ -362,7 +380,8 @@ async def still_eligible(tx, tg, guard):
         guard["group"],
     )
     return bool(
-        row
+        tg > 0
+        and row
         and row["start"] > datetime.now(tx.cfg.zone).isoformat(timespec="minutes")
         and (
             not row["answer"]
@@ -418,15 +437,33 @@ async def process_one(db, bot: Bot | None = None):
         if not job:
             return False
         msg = json.loads(job["payload"])
-        p = await tx.identify(msg["tg"], msg["name"])
+        if "group_status" in msg:
+            if not msg["connected"]:
+                await reminder_menu.disconnect(tx, msg["group_status"])
+            else:
+                await tx.run(
+                    "UPDATE reminder_settings SET title=? WHERE chat=?",
+                    msg["title"],
+                    msg["group_status"],
+                )
+            await tx.run("UPDATE updates SET payload=NULL WHERE id=?", job["id"])
+            return True
+        if "link_chat" in msg:
+            if not await reminder_menu.link_request(tx, msg):
+                await tx.run("UPDATE updates SET payload=NULL WHERE id=?", job["id"])
+                return True
+        else:
+            p = await tx.identify(msg["tg"], msg["name"])
+        linking = "link_chat" in msg
         use_model = (
-            allowed(p, "reply")
+            not linking
+            and allowed(p, "reply")
             and not msg["callback"]
             and not msg.get("guided_reply")
             and msg["text"].strip()
             and not msg["text"].strip().startswith("/")
         )
-        if not use_model:
+        if not use_model and not linking:
             menu_message = msg.get("menu_message")
             text = msg["text"].strip()
             if msg["callback"] and text.startswith("notice:"):
@@ -466,9 +503,21 @@ async def process_one(db, bot: Bot | None = None):
             await finish(tx, job, msg, response, menu_message)
             return True
 
-        data = await snapshot(tx, p)
-        ctx, stored = await conversation.begin_turn(tx, p, data)
-        local = local_time(tx)
+        if not linking:
+            data = await snapshot(tx, p)
+            ctx, stored = await conversation.begin_turn(tx, p, data)
+            local = local_time(tx)
+
+    if linking:
+        title = await reminder_menu.verify_link(bot, msg)
+        async with db.transaction() as tx:
+            if await reminder_menu.link_request(tx, msg):
+                await finish(
+                    tx, job, msg, await reminder_menu.propose_link(tx, msg, title)
+                )
+            else:
+                await tx.run("UPDATE updates SET payload=NULL WHERE id=?", job["id"])
+        return True
 
     # Release SQLite during network I/O. Competing workers can only finish once.
     response = None
@@ -537,7 +586,7 @@ async def refresh_view(tx, tg, body):
             "Choose an event.",
         ):
             view = dict(page=None)
-    if not view:
+    if not view or view.get("link"):
         return True
     if guided := view.get("prompt") or view.get("guided"):
         return bool(
@@ -589,6 +638,9 @@ async def refresh_view(tx, tg, body):
 
 
 async def deliver_message(bot, tg, body, markup, prompt):
+    if (body.get("view") or {}).get("link"):
+        me = await bot.get_me()
+        body["text"] = body["text"].replace("@BotUsername", f"@{me.username}")
     if message_id := body.get("menu_message"):
         try:
             if prompt:
@@ -626,7 +678,15 @@ async def deliver_one(db, bot: Bot):
         if not job:
             return False
         body = json.loads(job["body"])
-        if (
+        notice = body.get("notice", {})
+        tracked = "run" in notice
+        if tracked:
+            body["text"] = await reminders.render(tx, job["tg"], notice)
+            if not body["text"]:
+                await reminders.outcome(tx, notice, "skipped")
+                await tx.run("DELETE FROM deliveries WHERE id=?", job["id"])
+                return True
+        elif (
             body.get("access") != await access_stamp(tx, job["tg"])
             or (
                 "registration" in body
@@ -657,15 +717,26 @@ async def deliver_one(db, bot: Bot):
         message_id = await deliver_message(bot, job["tg"], body, markup, prompt)
     except TelegramAPIError as exc:
         async with db.transaction() as tx:
-            if job["attempts"] < 7:
+            permanent = tracked and isinstance(
+                exc, (TelegramForbiddenError, TelegramBadRequest, TelegramMigrateToChat)
+            )
+            if not permanent and job["attempts"] < 7:
                 await tx.run(
                     "UPDATE deliveries SET attempts=attempts+1,due=? WHERE id=?",
                     now() + getattr(exc, "retry_after", 2 ** job["attempts"]),
                     job["id"],
                 )
                 return True
-        logging.getLogger(__name__).warning("Telegram delivery exhausted retries")
+            if permanent and notice["channel"] == "group":
+                await reminder_menu.disconnect(tx, job["tg"])
+        logging.getLogger(__name__).warning(
+            "Telegram delivery failed (%s)", type(exc).__name__
+        )
     async with db.transaction() as tx:
+        if tracked:
+            await reminders.outcome(
+                tx, notice, "sent" if message_id is not None else "failed"
+            )
         if message_id is not None and prompt:
             await tx.run(
                 "UPDATE guided_flows SET prompt_message=? WHERE token=?",

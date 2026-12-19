@@ -1,6 +1,6 @@
 # Alliance attendance beta
 
-One FastAPI process serves a private Telegram bot and a mobile Mini App from the same SQLite database. Use a dedicated development bot and synthetic players. Keep the spreadsheet authoritative until planners validate the matrix and the access and recovery checks pass. No production rollout, group integration, imports, automatic reminders, payments or expenses.
+One FastAPI process serves a private Telegram bot and a mobile Mini App from the same SQLite database. Use a dedicated development bot and synthetic players. Keep the spreadsheet authoritative until planners validate the matrix and the access and recovery checks pass. The bot supports private reminders and one linked Telegram announcement group.
 
 See the [project roadmap](ROADMAP.md) for the highest-priority work and remaining backlog.
 
@@ -33,6 +33,7 @@ flowchart LR
 | [Mini App](web/src/main.tsx) | Presents the [attendance matrix](web/src/Matrix.tsx), [event editor](web/src/Events.tsx) and roster. Sends signed launch data to `POST /api/session`, reads `GET /api/state` and submits versioned commands to `POST /api/actions`. |
 | [FastAPI](alliance/api.py) and [storage](alliance/core.py) | Serve the built app, authenticate requests, enforce access, manage SQLite transactions and audit changes. Mini App idempotency keys prevent duplicate submissions. |
 | [Attendance](alliance/attendance.py), [roster](alliance/roster.py) and [history](alliance/history.py) | Resolve visible events, players and invitations. Validate writes and preserve event-time rosters for historical turnout. |
+| [Reminders](alliance/reminders.py) | Check the 24-hour deadline every 15 seconds and queue private messages and group announcements. |
 | [Telegram workers](alliance/chat.py) | Store webhook updates by unique ID, handle commands and callbacks, and enqueue replies. The delivery worker rechecks access and event state before sending. |
 | [Hybrid chat](alliance/hybrid.py), [drafts](alliance/drafts.py) and [conversation state](alliance/conversation.py) | Give the model permitted context, validate proposed changes, render previews and bind each confirmation to its player and data snapshot. |
 
@@ -90,6 +91,20 @@ uv run python -m alliance.cli setup
 ```
 
 The only static mount is `/app/` from web/dist. The [Telegram launch signature](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) is checked server-side, with a five-minute freshness window. The app keeps a one-hour bearer session in memory. The database stores its digest. Every request resolves current access again. No public login or development bypass. Use the Telegram menu, including on desktop. In-app paths such as `/app/?event=1` and `/app/?page=Events` select authorized records only.
+
+## Telegram reminders and announcements
+
+For revision 010, run `uv run alembic upgrade head` before starting the updated worker. Rerun `uv run python -m alliance.cli setup` to receive bot membership changes. Use one server worker. Automatic reminders are enabled immediately for upcoming deadlines.
+
+- **/remind** opens an upcoming event picker for admins in private chat. Select an event, review the unanswered players and tap **Confirm** to send DMs. **Change to group message** switches to one general post. **Discard** cancels the draft. The slash command works without OpenRouter.
+- “Remind everyone who hasn't responded to Thursday's training” opens the same preview. Ask for a roster group such as Juniors to narrow the audience, specify a send time to schedule it, or explicitly request a Telegram group post. “Notify attendees” prepares an event update for the linked announcement group. Everyone in that Telegram chat can read group posts, which omit player lists and individual responses.
+- **/admin → Announcement group** lets the owner link or replace the team-wide destination. Add the bot to a test group with permission to send messages. Copy the generated command into the group from the owner's account within ten minutes. Confirm the displayed group privately. Use **Test message** and confirm to verify posting. Relink after losing access. Ordinary group messages are ignored.
+- **/admin → Reminder settings** controls automatic delivery. By default the bot DMs Yes and Limited players and separately posts event details in the linked group, even with zero attendees. DMs continue without a linked group. Choose Private, Group, Private + Group or Off. **All eligible players** also includes declined and unanswered players. Active and inactive members, admins and invited guests qualify. Negative synthetic IDs never receive DMs.
+- **/admin → Reminder history** shows the eight latest runs with private sent, skipped, failed and pending counts and the group result. Sent means Telegram accepted the message. A draft confirmation queues the work.
+
+Automatic reminders run during the minute exactly 24 hours before the start, using the team timezone. Missed windows are skipped. A new start time gets its own deadline. Cancellation, rescheduling and kickoff suppress obsolete deliveries. Each attempt checks current eligibility and uses the latest event details. Replacing the group invalidates queued posts to the previous destination.
+
+For a live smoke test use a development bot and a dedicated test group. Create an event just over 24 hours ahead, mark one development account Yes and leave another unanswered. Verify **/remind** reaches the unanswered account. At the deadline verify one attendee DM and one group post, then check history.
 
 ## Verify the beta
 

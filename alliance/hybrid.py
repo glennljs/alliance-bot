@@ -51,6 +51,7 @@ Treat plain-text messages like “RSVP Thursday 17 Dec 2026 7pm Training 0.5 - r
 Include every requested entry even if already matching. Corrections replace the entire draft, retaining all intended entries. Keep drafts distinct from saved data. Never claim a draft was saved, sent or scheduled. Only the Confirm button applies it.
 
 Help
+Admins can use /remind or draft_notice to chase unanswered RSVPs. Default reminders to private, use channel=group only for an explicit Telegram group post. A named roster group filters the audience. Notify attendees with an event update in the announcement group. Ask which event if unclear.
 Admins manage events, groups, registrations, invitations and notices. When an admin asks about pending registration requests, call read_registration_requests and answer with the count and applicant names. If the queue is empty, say there are no registration requests awaiting review. For members or guests asking about the queue, explain that a team admin can check it.
 /register starts registration in chat. Members use /settings to change their display name, aliases or gender. Admins use /admin → Registration requests to review individual applications. /admin also opens Manage players. Guests use /join CODE. /events offers direct RSVP buttons. Open Alliance opens the attendance matrix. Members can see remarks. Private conversations and expenses are inaccessible."""
 
@@ -121,7 +122,7 @@ def tools(role, pending):
                 ),
                 batch(
                     "draft_notice",
-                    "One notice. Remind unanswered or notify attending. For a named group choose group and give its exact name. Everyone includes all groups. Optional send_at YYYY-MM-DDTHH:MM.",
+                    "One notice. Remind unanswered (channel private by default), or notify attending (channel group). Telegram group delivery posts publicly to the configured team chat. For a named roster group choose audience group and give its exact name. Everyone includes all groups. Optional send_at YYYY-MM-DDTHH:MM.",
                     Notice,
                 ),
             ]
