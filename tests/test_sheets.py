@@ -36,6 +36,10 @@ async def test_fixture_and_destination(api, monkeypatch):
     assert rows[1][1:] == [48] * 12
     assert rows[2][1:] == [8] * 12
     assert rows[3][1:] == [16] * 12
+    assert [
+        row[1]["userEnteredFormat"]["numberFormat"]["pattern"]
+        for row in rendered[0][1:4]
+    ] == ['0" (24F / 24M)"', '0" (0F / 8M)"', '0" (8F / 8M)"']
     assert any("0.5\nLight drills only" in row for row in rows)
     requests = batch(0, rendered, "today", {"rowCount": 20, "columnCount": 8})
     grid = requests[0]["updateSheetProperties"]["properties"]["gridProperties"]
@@ -77,10 +81,26 @@ def test_history_and_literal_cells():
     assert "Estimated roster" in rows[0][1]
     assert rows[1] == ["Attending", 1, 0]
     assert rows[3] == ["Unanswered", 0, 2]
+    assert (
+        rendered[0][1][1]["userEnteredFormat"]["numberFormat"]["pattern"]
+        == '0" (1F / 0M)"'
+    )
+    assert (
+        rendered[0][3][2]["userEnteredFormat"]["numberFormat"]["pattern"]
+        == '0" (2F / 0M)"'
+    )
     assert rows[4] == ["Female · 2", 1, 0]
     assert rows[5] == ["=1+2", "0.5\nFrom 9:30am · Until 11am\n=SUM(A1)", "—"]
     assert rows[6] == ["=1+2", "·", "—"]
     assert "formulaValue" not in json.dumps(rendered)
+    guest["gender"] = "Unspecified"
+    data["settings"]["grouping"] = "name"
+    rows = matrix(data, "2030-02", "")[0]
+    assert (
+        rows[3][2]["userEnteredFormat"]["numberFormat"]["pattern"]
+        == '0" (1F / 0M / 1U)"'
+    )
+    assert values(rows)[4] == ["Female", 1, 0]
     data["events"] = []
     assert values(matrix(data, "2030-03", "")[0])[-2] == ["=1+2"]
 

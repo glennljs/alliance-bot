@@ -92,6 +92,23 @@ def column_name(index):
     return result
 
 
+def summary_cell(counts, key, style):
+    result = cell(counts[key], style)
+    if key in ("attending", "limited", ""):
+        female = counts[key, "Female"]
+        male = counts[key, "Male"]
+        unspecified = counts[key] - female - male
+        breakdown = f"{female}F / {male}M"
+        if unspecified:
+            breakdown += f" / {unspecified}U"
+        # Keep the underlying total numeric for spreadsheet calculations.
+        result["userEnteredFormat"]["numberFormat"] = {
+            "type": "NUMBER",
+            "pattern": f'0" ({breakdown})"',
+        }
+    return result
+
+
 def matrix(data, month, url):
     events = [e for e in data["events"] if not e["cancelled"]]
     grouping = data["settings"]["grouping"]
@@ -113,12 +130,14 @@ def matrix(data, month, url):
             reply = replies.get((event["id"], pid), {})
             answers[key, pid] = reply
             answer = reply.get("answer") or ""
+            player_gender = gender(player)
             counts[answer] += 1
+            counts[answer, player_gender] += 1
             if answer in ("yes", "limited"):
                 counts["attending"] += 1
                 counts["section", key] += 1
-                counts["gender", gender(player)] += 1
-            genders.add(gender(player))
+                counts["attending", player_gender] += 1
+            genders.add(player_gender)
         columns.append(answers)
         totals.append(counts)
         start = datetime.fromisoformat(event["start"])
@@ -151,7 +170,10 @@ def matrix(data, month, url):
 
     def summary(label, key, style="total"):
         rows.append(
-            [cell(label, style, left=True), *(cell(c[key], style) for c in totals)]
+            [
+                cell(label, style, left=True),
+                *(summary_cell(c, key, style) for c in totals),
+            ]
         )
 
     summary("Attending", "attending")
@@ -159,7 +181,7 @@ def matrix(data, month, url):
     summary("Unanswered", "")
     if grouping != "gender":
         for label in sorted(genders):
-            summary(label, ("gender", label))
+            summary(label, ("attending", label))
     frozen = len(rows)
     for key, players in sorted(names.items()):
         summary(f"{key} · {len(players)}", ("section", key), "section")
