@@ -2,7 +2,7 @@ services:
   alliance:
     build: .
     restart: unless-stopped
-    env_file: .env
+    env_file: ${ALLIANCE_ENV_FILE:-.env}
     environment:
       DATABASE_URL: sqlite+aiosqlite:////data/alliance.sqlite
     volumes:

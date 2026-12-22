@@ -43,7 +43,7 @@ def test_fetches_before_forwarding_command(tmp_path):
         "OPENROUTER_API_KEY": "stale-fixture",
         "INFISICAL_PROJECT_ID": "fixture-project",
         "INFISICAL_ENVIRONMENT": "prod",
-        "INFISICAL_SECRET_PATH": "/alliance",
+        "INFISICAL_SECRET_PATH": "/",
         "INFISICAL_DOMAIN": "https://example.invalid",
         "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID": "fixture-id",
         "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET": "fixture-secret",
@@ -61,7 +61,7 @@ def test_fetches_before_forwarding_command(tmp_path):
     ]
     assert "--projectId=fixture-project" in calls[1]
     assert "--env=prod" in calls[1]
-    assert "--path=/alliance" in calls[1]
+    assert "--path=/" in calls[1]
     for flag in ("--prefer-local-env", "--include-imports=false", "--expand=false",
                  "--secret-overriding=false"):
         assert flag in calls[1]
@@ -100,7 +100,7 @@ def test_failure_never_starts_application(tmp_path, failure):
         "INFISICAL_DOMAIN": "https://example.invalid",
         "INFISICAL_PROJECT_ID": "" if failure == "missing-project" else "fixture-project",
         "INFISICAL_ENVIRONMENT": "prod",
-        "INFISICAL_SECRET_PATH": "/alliance",
+        "INFISICAL_SECRET_PATH": "/",
         "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID": "fixture-id",
         "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET": "fixture-secret",
     }
@@ -128,6 +128,7 @@ def test_compose_overlay_replaces_app_env_and_preserves_storage(tmp_path):
         if not key.startswith("COMPOSE_")
     }
     env["ALLIANCE_INFISICAL_ENV_FILE"] = str(credentials)
+    env["ALLIANCE_ENV_FILE"] = "nonexistent-deploy.env"
     result = subprocess.run(
         ["docker", "compose", "--env-file", "/dev/null", "-f", "compose.yaml",
          "-f", "compose.infisical.yaml", "config", "--format", "json"],
@@ -145,6 +146,29 @@ def test_compose_overlay_replaces_app_env_and_preserves_storage(tmp_path):
     assert service["ports"][0]["host_ip"] == "127.0.0.1"
     assert service["restart"] == "unless-stopped"
     assert "healthcheck" in service
+
+
+@pytest.mark.parametrize("filename", [".env", "deploy.env"])
+def test_default_compose_accepts_legacy_or_deploy_file(tmp_path, filename):
+    import shutil
+
+    if not shutil.which("docker"):
+        pytest.skip("Docker Compose CLI required")
+    shutil.copyfile(ROOT / "compose.yaml", tmp_path / "compose.yaml")
+    (tmp_path / filename).write_text("TELEGRAM_BOT_TOKEN=fixture-token\n")
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith("COMPOSE_") and key != "ALLIANCE_ENV_FILE"}
+    if filename == "deploy.env":
+        env["ALLIANCE_ENV_FILE"] = filename
+    result = subprocess.run(
+        ["docker", "compose", "--env-file", "/dev/null", "config", "--format", "json"],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    service = json.loads(result.stdout)["services"]["alliance"]
+    assert service["environment"]["TELEGRAM_BOT_TOKEN"] == "fixture-token"
+    assert "target" not in service["build"]
+    assert service["environment"]["DATABASE_URL"] == "sqlite+aiosqlite:////data/alliance.sqlite"
 
 
 def test_opt_in_target_keeps_original_startup_command():

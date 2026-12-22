@@ -1,5 +1,6 @@
 .env*
 !.env.example
+/deploy.env
 .venv/
 __pycache__/
 .pytest_cache/
