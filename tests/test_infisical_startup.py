@@ -18,12 +18,18 @@ def test_fetches_before_forwarding_command(tmp_path):
         "import json, os, sys\n"
         "with open(os.environ['CALL_LOG'], 'a') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "assert 'INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN' not in os.environ\n"
         "if 'login' in sys.argv:\n"
+        "    assert 'INFISICAL_TOKEN' not in os.environ\n"
         "    assert os.environ['INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET'] == 'fixture-secret'\n"
         "    print('fixture-token')\n"
         "else:\n"
         "    assert os.environ['INFISICAL_TOKEN'] == 'fixture-token'\n"
         "    assert 'INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET' not in os.environ\n"
+        "    assert 'INFISICAL_UNIVERSAL_AUTH_CLIENT_ID' not in os.environ\n"
+        "    for key in ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_WEBHOOK_SECRET', 'OPENROUTER_API_KEY'):\n"
+        "        assert key not in os.environ\n"
+        "    assert os.environ['DATABASE_URL'] == 'sqlite+aiosqlite:////data/alliance.sqlite'\n"
         "    os.execvp(sys.argv[sys.argv.index('--') + 1], sys.argv[sys.argv.index('--') + 1:])\n"
     )
     cli.chmod(0o755)
@@ -31,6 +37,10 @@ def test_fetches_before_forwarding_command(tmp_path):
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "CALL_LOG": str(tmp_path / "calls"),
+        "DATABASE_URL": "sqlite+aiosqlite:////data/alliance.sqlite",
+        "TELEGRAM_BOT_TOKEN": "stale-fixture",
+        "TELEGRAM_WEBHOOK_SECRET": "stale-fixture",
+        "OPENROUTER_API_KEY": "stale-fixture",
         "INFISICAL_PROJECT_ID": "fixture-project",
         "INFISICAL_ENVIRONMENT": "prod",
         "INFISICAL_SECRET_PATH": "/alliance",
@@ -52,7 +62,21 @@ def test_fetches_before_forwarding_command(tmp_path):
     assert "--projectId=fixture-project" in calls[1]
     assert "--env=prod" in calls[1]
     assert "--path=/alliance" in calls[1]
+    for flag in ("--prefer-local-env", "--include-imports=false", "--expand=false",
+                 "--secret-overriding=false"):
+        assert flag in calls[1]
     assert "fixture-secret" not in str(calls)
+    # A later invocation (restart or maintenance) must log in again, not reuse a token.
+    env["INFISICAL_TOKEN"] = "expired-fixture-token"
+    env["INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN"] = "also-expired"
+    result = subprocess.run(
+        ["sh", str(WRAPPER), "sh", "-c", "exit 17"],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 17
+    calls = [json.loads(line) for line in (tmp_path / "calls").read_text().splitlines()]
+    assert len(calls) == 4
+    assert "login" in calls[2]
 
 
 @pytest.mark.parametrize("failure", ["login", "empty-token", "fetch", "missing-project"])
@@ -121,3 +145,10 @@ def test_compose_overlay_replaces_app_env_and_preserves_storage(tmp_path):
     assert service["ports"][0]["host_ip"] == "127.0.0.1"
     assert service["restart"] == "unless-stopped"
     assert "healthcheck" in service
+
+
+def test_opt_in_target_keeps_original_startup_command():
+    commands = [line for line in (ROOT / "Dockerfile").read_text().splitlines()
+                if line.startswith("CMD ")]
+    assert len(commands) == 2
+    assert commands[0] == commands[1]
