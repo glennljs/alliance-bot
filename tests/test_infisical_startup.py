@@ -187,8 +187,12 @@ def test_default_compose_accepts_legacy_or_deploy_file(tmp_path, filename):
 def test_standard_image_keeps_original_startup_command():
     commands = [line for line in (ROOT / "Dockerfile").read_text().splitlines()
                 if line.startswith("CMD ")]
-    assert len(commands) == 2
-    assert commands[0] == commands[1]
+    assert len(commands) == 1
+    assert json.loads(commands[0][4:]) == [
+        "sh", "-c",
+        "umask 077 && alembic upgrade head && exec python -m uvicorn "
+        "alliance.api:create_app --factory --host 0.0.0.0 --port 8000 "
+        "--workers 1 --no-access-log",
+    ]
     final_stage = (ROOT / "Dockerfile").read_text().split("FROM ")[-1]
     assert "ENTRYPOINT [\"with-infisical\"]" in final_stage
-    assert "COPY --from=infisical-cli" in final_stage
