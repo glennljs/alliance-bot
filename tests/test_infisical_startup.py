@@ -11,6 +11,43 @@ ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = ROOT / "docker" / "with-infisical"
 
 
+@pytest.mark.parametrize("selectors", [False, True])
+def test_without_identity_uses_local_secrets_without_calling_cli(tmp_path, selectors):
+    cli = tmp_path / "infisical"
+    cli.write_text("#!/bin/sh\nexit 99\n")
+    cli.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.defpath}",
+        "TELEGRAM_BOT_TOKEN": "local-fixture",
+        "INFISICAL_PROJECT_ID": "",
+        "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID": "",
+        "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET": "",
+    }
+    if selectors:
+        env.update(INFISICAL_DOMAIN="https://example.invalid",
+                   INFISICAL_ENVIRONMENT="prod", INFISICAL_SECRET_PATH="/")
+    result = subprocess.run(
+        ["sh", str(WRAPPER), "sh", "-c", 'test "$TELEGRAM_BOT_TOKEN" = local-fixture'],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("key", [
+    "INFISICAL_PROJECT_ID", "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID",
+    "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET",
+])
+def test_partial_infisical_configuration_never_falls_back(tmp_path, key):
+    marker = tmp_path / "started"
+    env = {"PATH": os.defpath, key: "fixture", "TELEGRAM_BOT_TOKEN": "local-fixture"}
+    result = subprocess.run(
+        ["sh", str(WRAPPER), "touch", str(marker)],
+        env=env, capture_output=True, text=True,
+    )
+    assert result.returncode != 0
+    assert not marker.exists()
+
+
 def test_fetches_before_forwarding_command(tmp_path):
     cli = tmp_path / "infisical"
     cli.write_text(
@@ -97,6 +134,7 @@ def test_failure_never_starts_application(tmp_path, failure):
     env = {
         "PATH": f"{tmp_path}:{os.defpath}",
         "FAILURE": failure,
+        "TELEGRAM_BOT_TOKEN": "local-fixture-must-not-fallback",
         "INFISICAL_DOMAIN": "https://example.invalid",
         "INFISICAL_PROJECT_ID": "" if failure == "missing-project" else "fixture-project",
         "INFISICAL_ENVIRONMENT": "prod",
@@ -113,41 +151,6 @@ def test_failure_never_starts_application(tmp_path, failure):
     assert "fixture-secret" not in result.stdout + result.stderr
 
 
-def test_compose_overlay_replaces_app_env_and_preserves_storage(tmp_path):
-    # This is daemon-free configuration validation, not a container launch.
-    import shutil
-
-    if not shutil.which("docker"):
-        pytest.skip("Docker Compose CLI required for configuration validation")
-    for name in ("compose.yaml", "compose.infisical.yaml"):
-        shutil.copyfile(ROOT / name, tmp_path / name)
-    credentials = tmp_path / "credentials.env"
-    credentials.write_text("INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=fixture-$literal\n")
-    env = {
-        key: value for key, value in os.environ.items()
-        if not key.startswith("COMPOSE_")
-    }
-    env["ALLIANCE_INFISICAL_ENV_FILE"] = str(credentials)
-    env["ALLIANCE_ENV_FILE"] = "nonexistent-deploy.env"
-    result = subprocess.run(
-        ["docker", "compose", "--env-file", "/dev/null", "-f", "compose.yaml",
-         "-f", "compose.infisical.yaml", "config", "--format", "json"],
-        cwd=tmp_path, env=env, capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    service = json.loads(result.stdout)["services"]["alliance"]
-    assert service["build"]["target"] == "infisical"
-    # Compose escapes literal dollars when serializing a reusable config.
-    assert service["environment"]["INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET"] == "fixture-$$literal"
-    assert "TELEGRAM_BOT_TOKEN" not in service["environment"]
-    assert service["environment"]["DATABASE_URL"] == "sqlite+aiosqlite:////data/alliance.sqlite"
-    assert service["volumes"][0]["source"] == "alliance-data"
-    assert service["volumes"][0]["target"] == "/data"
-    assert service["ports"][0]["host_ip"] == "127.0.0.1"
-    assert service["restart"] == "unless-stopped"
-    assert "healthcheck" in service
-
-
 @pytest.mark.parametrize("filename", [".env", "deploy.env"])
 def test_default_compose_accepts_legacy_or_deploy_file(tmp_path, filename):
     import shutil
@@ -155,7 +158,8 @@ def test_default_compose_accepts_legacy_or_deploy_file(tmp_path, filename):
     if not shutil.which("docker"):
         pytest.skip("Docker Compose CLI required")
     shutil.copyfile(ROOT / "compose.yaml", tmp_path / "compose.yaml")
-    (tmp_path / filename).write_text("TELEGRAM_BOT_TOKEN=fixture-token\n")
+    template = (ROOT / (".env.example" if filename == ".env" else "deploy.env.example")).read_text()
+    (tmp_path / filename).write_text(template.replace("TELEGRAM_BOT_TOKEN=", "TELEGRAM_BOT_TOKEN=fixture-token"))
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("COMPOSE_") and key != "ALLIANCE_ENV_FILE"}
     if filename == "deploy.env":
@@ -168,11 +172,23 @@ def test_default_compose_accepts_legacy_or_deploy_file(tmp_path, filename):
     service = json.loads(result.stdout)["services"]["alliance"]
     assert service["environment"]["TELEGRAM_BOT_TOKEN"] == "fixture-token"
     assert "target" not in service["build"]
+    assert service["environment"]["INFISICAL_PROJECT_ID"] == ""
+    assert service["environment"]["INFISICAL_UNIVERSAL_AUTH_CLIENT_ID"] == ""
+    assert service["environment"]["INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET"] == ""
+    assert service["environment"]["INFISICAL_SECRET_PATH"] == "/"
+    assert service["volumes"][0]["source"] == "alliance-data"
+    assert service["volumes"][0]["target"] == "/data"
+    assert service["ports"][0]["host_ip"] == "127.0.0.1"
+    assert service["restart"] == "unless-stopped"
+    assert "healthcheck" in service
     assert service["environment"]["DATABASE_URL"] == "sqlite+aiosqlite:////data/alliance.sqlite"
 
 
-def test_opt_in_target_keeps_original_startup_command():
+def test_standard_image_keeps_original_startup_command():
     commands = [line for line in (ROOT / "Dockerfile").read_text().splitlines()
                 if line.startswith("CMD ")]
     assert len(commands) == 2
     assert commands[0] == commands[1]
+    final_stage = (ROOT / "Dockerfile").read_text().split("FROM ")[-1]
+    assert "ENTRYPOINT [\"with-infisical\"]" in final_stage
+    assert "COPY --from=infisical-cli" in final_stage

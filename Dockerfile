@@ -28,7 +28,7 @@ USER alliance
 EXPOSE 8000
 CMD ["sh", "-c", "umask 077 && alembic upgrade head && exec python -m uvicorn alliance.api:create_app --factory --host 0.0.0.0 --port 8000 --workers 1 --no-access-log"]
 
-# Only the opt-in target downloads the CLI. Both published architectures are pinned.
+# The standard image includes the CLI; both published architectures are pinned.
 FROM python:3.12-slim AS infisical-cli
 ARG TARGETARCH
 RUN TARGETARCH="$TARGETARCH" python - <<'PY'
@@ -58,12 +58,9 @@ with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
 Path("/infisical").chmod(0o755)
 PY
 
-FROM runtime AS infisical
+FROM runtime AS application
 COPY --from=infisical-cli /infisical /usr/local/bin/infisical
 COPY --chmod=755 docker/with-infisical /usr/local/bin/with-infisical
 ENTRYPOINT ["with-infisical"]
 # Setting ENTRYPOINT clears an inherited CMD, so repeat the original startup.
 CMD ["sh", "-c", "umask 077 && alembic upgrade head && exec python -m uvicorn alliance.api:create_app --factory --host 0.0.0.0 --port 8000 --workers 1 --no-access-log"]
-
-# Keep ordinary builds and the existing GHCR publication on the original image.
-FROM runtime AS default

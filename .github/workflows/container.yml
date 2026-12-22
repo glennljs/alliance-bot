@@ -26,8 +26,13 @@ jobs:
       - name: Check Dockerfile without publishing
         if: github.event_name == 'pull_request'
         run: |
-          docker build .
-          docker build --target infisical .
+          docker build -t alliance-check .
+          docker run --rm --read-only \
+            -e TELEGRAM_BOT_TOKEN=123456:fixture_token \
+            -e TELEGRAM_WEBHOOK_SECRET=fixture_webhook_secret_123456 \
+            -e OWNER_TELEGRAM_ID=123456 \
+            -e PUBLIC_BASE_URL=https://example.invalid \
+            alliance-check python -m alliance.check_config
 
   publish:
     needs: check

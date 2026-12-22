@@ -2,6 +2,13 @@
 # Also invoke explicitly for docker compose exec; exec bypasses ENTRYPOINT.
 set -eu
 umask 077
+[ "$#" -gt 0 ] || { printf '%s\n' 'with-infisical: command required' >&2; exit 1; }
+
+# Empty project/client credentials select local environment mode. Selector
+# defaults alone do not enable Infisical. Partial identity config is an error.
+if [ -z "${INFISICAL_PROJECT_ID:-}${INFISICAL_UNIVERSAL_AUTH_CLIENT_ID:-}${INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET:-}" ]; then
+    exec "$@"
+fi
 
 : "${INFISICAL_DOMAIN:?Set INFISICAL_DOMAIN}"
 : "${INFISICAL_PROJECT_ID:?Set INFISICAL_PROJECT_ID}"
@@ -9,7 +16,6 @@ umask 077
 : "${INFISICAL_SECRET_PATH:?Set INFISICAL_SECRET_PATH}"
 : "${INFISICAL_UNIVERSAL_AUTH_CLIENT_ID:?Set INFISICAL_UNIVERSAL_AUTH_CLIENT_ID}"
 : "${INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET:?Set INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET}"
-[ "$#" -gt 0 ] || { printf '%s\n' 'with-infisical: command required' >&2; exit 1; }
 
 # Never reuse a deployment-time token on an automatic container restart.
 unset INFISICAL_TOKEN INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN
