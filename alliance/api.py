@@ -15,6 +15,7 @@ from .attendance import apply, parse, snapshot
 from .chat import deliver_one, extract, process_one, worker
 from .core import DB, Problem, Settings, require
 from .reminders import scheduler
+from .sheets import publisher
 
 
 async def body(request):
@@ -37,6 +38,8 @@ def create_app(cfg=None, workers=True):
                 asyncio.create_task(worker(process_one, db, bot)),
                 asyncio.create_task(worker(deliver_one, db, bot)),
             ]
+            if db.cfg.sheets_enabled:
+                tasks.append(asyncio.create_task(publisher(db)))
         try:
             yield
         finally:

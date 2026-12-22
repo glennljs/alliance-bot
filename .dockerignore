@@ -4,6 +4,7 @@
 !uv.lock
 !alembic.ini
 !alliance/*.py
+!alliance/personalities/*.py
 !migrations/env.py
 !migrations/versions/*.py
 !web/package.json

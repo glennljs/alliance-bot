@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -39,12 +40,24 @@ class Storage(BaseSettings):
 
 
 class Settings(Storage):
+    google_spreadsheet_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]*$")
+    google_sheet_id: int | None = Field(default=None, ge=0)
+    google_service_account_file: str = Field(default="", repr=False)
+
     openrouter_api_key: str = Field(default="", repr=False)
     openrouter_model: str = "openai/gpt-6-luna"
     telegram_bot_token: str = Field(pattern=r"^[0-9]+:[\w-]+$", repr=False)
     telegram_webhook_secret: str = Field(pattern=r"^[a-zA-Z0-9_-]{24,256}$", repr=False)
     owner_telegram_id: int = Field(gt=0, lt=2**53)
     public_base_url: str = Field(pattern=r"^https://[A-Za-z0-9.-]+(:\d+)?$")
+
+    @property
+    def sheets_enabled(self):
+        return bool(
+            self.google_spreadsheet_id
+            and self.google_sheet_id is not None
+            and self.google_service_account_file
+        )
 
 
 class Problem(Exception):
@@ -97,6 +110,7 @@ def verify(data, cfg):
 class DB:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.sheet_changed = asyncio.Event()
         self.engine = create_async_engine(
             cfg.database_url, hide_parameters=True, connect_args={"timeout": 10}
         )
@@ -106,7 +120,16 @@ class DB:
         async with self.engine.begin() as connection:
             await connection.exec_driver_sql("PRAGMA foreign_keys=ON")
             await connection.exec_driver_sql("BEGIN IMMEDIATE")
-            yield Tx(connection, self.cfg)
+            tx = Tx(connection, self.cfg)
+            track = getattr(self.cfg, "sheets_enabled", False)
+            if track:
+                before = await tx.one("SELECT revision FROM sheet_sync")
+            yield tx
+            changed = track and before != await tx.one(
+                "SELECT revision FROM sheet_sync"
+            )
+        if changed:
+            self.sheet_changed.set()
 
 
 class Tx:
@@ -135,7 +158,9 @@ class Tx:
             int(role == "pending"),
         )
         if role == "admin":
-            await self.run("UPDATE players SET role='admin' WHERE tg=?", tg)
+            await self.run(
+                "UPDATE players SET role='admin' WHERE tg=? AND role!='admin'", tg
+            )
         return await self.one("SELECT * FROM players WHERE tg=?", tg)
 
     async def login(self, data):

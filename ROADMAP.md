@@ -3,10 +3,12 @@
 ## Highest priorities
 
 1. **Attendance change history for admins.** Show who made each RSVP change, whose attendance changed, when it changed, and the old and new values. Let admins review changes by event and identify last-minute edits relative to the start time. The existing audit log supplies basic action records.
-2. **Google Sheets sync and Excel export.** Sync the attendance matrix with Google Sheets and offer an `.xlsx` export. Decide the sync direction and how spreadsheet edits should be handled before implementation.
+2. **Excel export.** Offer an `.xlsx` download of the attendance matrix.
 3. **Google Calendar sync.** Sync Alliance events with Google Calendar, including reschedules and cancellations. Decide the sync direction and target calendar before implementation.
 
 ## Beta verification
+
+- Verify the [one-way Google Sheets mirror](README.md#google-sheets-attendance) with a regular member account.
 
 - Verify [manual and automatic reminders](README.md#telegram-reminders-and-announcements) with a development bot and test group.
 

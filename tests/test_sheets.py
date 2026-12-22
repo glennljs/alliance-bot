@@ -1,0 +1,210 @@
+import asyncio
+import json
+import threading
+from contextlib import nullcontext
+from unittest.mock import Mock
+
+import pytest
+from conftest import act, create, login
+
+from alliance import sheets
+from alliance.chat import manual, process_one
+from alliance.cli import seed
+from alliance.core import DB, Problem
+from alliance.sheet_matrix import batch, matrix
+
+
+def enable(db):
+    db.cfg.google_sheet_id = 0
+    db.cfg.google_spreadsheet_id = "test"
+    db.cfg.google_service_account_file = "fake.json"
+
+
+def values(rows):
+    return [[next(iter(c["userEnteredValue"].values())) for c in row] for row in rows]
+
+
+async def test_fixture_and_destination(api, monkeypatch):
+    enable(api.db)
+    seed(api.db.cfg)
+    upload = Mock()
+    monkeypatch.setattr(sheets, "upload", upload)
+    await sheets.publish_once(api.db)
+    rendered = upload.call_args.args[1]
+    rows = values(rendered[0])
+    assert len(rows[0]) == 13 and "Players · 80" in rows[0][0]
+    assert rows[1][1:] == [48] * 12
+    assert rows[2][1:] == [8] * 12
+    assert rows[3][1:] == [16] * 12
+    assert any("0.5\nLight drills only" in row for row in rows)
+    requests = batch(0, rendered, "today", {"rowCount": 20, "columnCount": 8})
+    grid = requests[0]["updateSheetProperties"]["properties"]["gridProperties"]
+    assert grid["columnCount"] == 13 and grid["rowCount"] == len(rows)
+    assert requests[1]["updateCells"]["range"] == {"sheetId": 0}
+    await sheets.publish_once(api.db)
+    upload.assert_called_once()
+    api.db.cfg.google_sheet_id = 1
+    await sheets.publish_once(api.db)
+    assert upload.call_count == 2 and upload.call_args.args[-1]
+
+
+def test_history_and_literal_cells():
+    player = dict(id=1, role="member", gender="Female", groups=[], name="=1+2")
+    guest = dict(player, id=2, role="guest", events=[2])
+    history = dict(players=[dict(player, gender="Women")], groups=[], estimated=True)
+    events = [
+        dict(id=i, start=f"2030-0{i}-01T09:00", title="Practice", cancelled=i == 3)
+        for i in (1, 2, 3)
+    ]
+    events[0]["history"] = history
+    reply = dict(
+        player=1,
+        event=1,
+        answer="limited",
+        arrival="09:30",
+        departure="11:00",
+        remark="=SUM(A1)",
+    )
+    data = dict(
+        players=[player, guest],
+        groups=[],
+        events=events,
+        replies=[reply],
+        settings=dict(grouping="gender"),
+    )
+    rendered = matrix(data, "2030-02", "https://example.com/#gid=0")
+    rows = values(rendered[0])
+    assert "Estimated roster" in rows[0][1]
+    assert rows[1] == ["Attending", 1, 0]
+    assert rows[3] == ["Unanswered", 0, 2]
+    assert rows[4] == ["Female · 2", 1, 0]
+    assert rows[5] == ["=1+2", "0.5\nFrom 9:30am · Until 11am\n=SUM(A1)", "—"]
+    assert rows[6] == ["=1+2", "·", "—"]
+    assert "formulaValue" not in json.dumps(rendered)
+    data["events"] = []
+    assert values(matrix(data, "2030-03", "")[0])[-2] == ["=1+2"]
+
+
+async def test_rollback_and_concurrent_publish(api, monkeypatch):
+    db = api.db
+    enable(db)
+    owner = await login(api, 11)
+    db.sheet_changed.clear()
+    with pytest.raises(ValueError):
+        async with db.transaction() as tx:
+            await tx.run("INSERT INTO groups(name) VALUES('rollback')")
+            raise ValueError()
+    assert not db.sheet_changed.is_set()
+    event = await create(api, owner)
+    assert db.sheet_changed.is_set()
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def upload(cfg, rendered, *args):
+        calls.append(values(rendered[0]))
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(sheets, "upload", upload)
+    task = asyncio.create_task(sheets.publisher(db))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        response = await act(
+            api, owner, "reply", event=event, event_version=1, version=0, answer="yes"
+        )
+        assert response.is_success and db.sheet_changed.is_set()
+        release.set()
+        async with asyncio.timeout(3):
+            while True:
+                async with db.transaction() as tx:
+                    if await tx.one(
+                        "SELECT 1 FROM sheet_sync WHERE revision=published"
+                    ):
+                        break
+                await asyncio.sleep(0.01)
+        assert [r[1][1] for r in calls] == [0, 1]
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_retry_restart_force_and_alerts(api, monkeypatch):
+    db = api.db
+    enable(db)
+    owner = await login(api, 11)
+    event = await create(api, owner)
+    upload = Mock()
+    monkeypatch.setattr(sheets, "upload", upload)
+    await sheets.publish_once(db)
+    async with db.transaction() as tx:
+        with pytest.raises(Problem):
+            await manual(tx, {"role": "member"}, {"text": "/sync", "callback": None})
+        msg = dict(tg=11, name="Owner", text="/sync", callback=None)
+        await tx.run("INSERT INTO updates(id,payload) VALUES(1,?)", json.dumps(msg))
+    await process_one(db)
+    await sheets.publish_once(db)
+    assert upload.call_count == 2
+    assert (await act(api, owner, "cancel", event=event, version=1)).is_success
+    upload.side_effect = TimeoutError("sensitive")
+    for failures in range(1, 7):
+        assert await sheets.publish_once(db) == failures
+    restarted = DB(db.cfg)
+    upload.side_effect = None
+    try:
+        await sheets.publish_once(restarted)
+    finally:
+        await restarted.engine.dispose()
+    assert len(upload.call_args.args[1][2]) == 0
+    async with db.transaction() as tx:
+        messages = [
+            json.loads(r["body"])["text"]
+            for r in await tx.rows("SELECT body FROM deliveries ORDER BY id")
+        ]
+        assert len(messages) == 4
+        assert "published" in messages[1] and "TimeoutError" in messages[2]
+        assert "sensitive" not in messages[2] and "published" in messages[3]
+        assert await tx.one(
+            "SELECT 1 FROM sheet_sync WHERE failures=0 AND revision=published"
+        )
+
+
+def test_initial_publish_and_protected_tab_zero(cfg, monkeypatch):
+    cfg.google_sheet_id = 0
+    cfg.google_spreadsheet_id = "test"
+    credentials = Mock(service_account_email="bot@example.com")
+    monkeypatch.setattr(
+        sheets.Credentials, "from_service_account_file", Mock(return_value=credentials)
+    )
+    session = Mock()
+    monkeypatch.setattr(sheets, "AuthorizedSession", lambda _: nullcontext(session))
+    tab = {
+        "properties": {
+            "sheetId": 0,
+            "title": "Sheet1",
+            "gridProperties": {"rowCount": 100, "columnCount": 26},
+        }
+    }
+    metadata = Mock()
+    metadata.json.return_value = {"sheets": [tab]}
+    contents = Mock()
+    contents.json.return_value = {"valueRanges": [{"values": [["existing tracker"]]}]}
+    session.get.side_effect = [metadata, contents, metadata, contents, metadata]
+    data = dict(players=[], events=[], replies=[], settings=dict(grouping="name"))
+    rendered = matrix(data, "2030-01", "")
+    with pytest.raises(sheets.SheetSetupError):
+        sheets.upload(cfg, rendered, "now", True)
+    session.post.assert_not_called()
+    contents.json.return_value = {"valueRanges": [{}]}
+    sheets.upload(cfg, rendered, "now", True)
+    requests = session.post.call_args.kwargs["json"]["requests"]
+    protection = requests[-1]["addProtectedRange"]["protectedRange"]
+    assert protection["range"] == {"sheetId": 0}
+    assert protection["editors"] == {"users": ["bot@example.com"]}
+    tab["protectedRanges"] = [{"range": {}, "requestingUserCanEdit": True}]
+    sheets.upload(cfg, rendered, "now", False)
+    assert all(
+        "addProtectedRange" not in r
+        for r in session.post.call_args.kwargs["json"]["requests"]
+    )

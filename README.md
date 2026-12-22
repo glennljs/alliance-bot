@@ -1,6 +1,6 @@
 # Alliance attendance beta
 
-One FastAPI process serves a private Telegram bot and a mobile Mini App from the same SQLite database. Use a dedicated development bot and synthetic players. Keep the spreadsheet authoritative until planners validate the matrix and the access and recovery checks pass. The bot supports private reminders and one linked Telegram announcement group.
+One FastAPI process serves a private Telegram bot and a mobile Mini App from the same SQLite database. Use a dedicated development bot and synthetic players. Use a separate empty tab for the Google Sheets mirror during planner verification. The bot supports private reminders and one linked Telegram announcement group.
 
 See the [project roadmap](ROADMAP.md) for the highest-priority work and remaining backlog.
 
@@ -171,6 +171,18 @@ uv run python -m alliance.cli setup
 Run `uv run python -m alliance.cli commands` to refresh only the default slash commands without changing the webhook or Mini App button.
 
 The only static mount is `/app/` from web/dist. The [Telegram launch signature](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) is checked server-side, with a five-minute freshness window. The app keeps a one-hour bearer session in memory. The database stores its digest. Every request resolves current access again. No public login or development bypass. Use the Telegram menu, including on desktop. In-app paths such as `/app/?event=1` and `/app/?page=Events` select authorized records only.
+
+## Google Sheets attendance
+
+Alliance publishes one protected **Attendance** tab from SQLite. It includes all non-cancelled events, member and invited guest display names, RSVP times and remarks, and historical rosters. Everyone with file access can see the entire matrix. The bot manages the whole tab, including its title, formatting and cell contents. Keep any separate planning records on another tab.
+
+1. Enable the [Sheets API](https://console.cloud.google.com/apis/library/sheets.googleapis.com) and create a [service account](https://developers.google.com/workspace/guides/create-credentials). Share the spreadsheet with its email as Editor. Keep file access restricted to the intended audience. Give regular members Viewer access where possible.
+2. Choose an empty grid tab. To retain a specific admin editor list, protect the entire tab in Google Sheets first and include the service account among its allowed editors. Otherwise the first successful write adds whole-tab protection for the service account. Verify permissions with a member account. Shared Drive membership determines file access independently of Telegram.
+3. Save the service account JSON privately with read access for the bot process only. In the local .env set `GOOGLE_SERVICE_ACCOUNT_FILE` to its path, `GOOGLE_SPREADSHEET_ID` to the identifier between `/d/` and `/edit`, and `GOOGLE_SHEET_ID` to the numeric gid, including 0. Leaving the credential path empty disables the publisher. For Docker, mount the file read-only at the configured container path, readable by UID 10001. For example, add `/secure/alliance-bot-google-key.json:/run/secrets/google.json:ro` under the service volumes in a local Compose override and set the container path to `/run/secrets/google.json`.
+4. Back up the database, run `uv run alembic upgrade head` (revision 014) and restart the single worker. Docker runs migrations at startup. Configure only one server to publish to each destination. The publisher checks for pending changes on startup, after committed team changes and at the next month boundary. It skips unchanged output. A new destination must be empty or contain a previously published matrix.
+5. Check the last-published time at the bottom. In private Telegram chat, admins can send **/sync** to force a fresh publish after a manual edit, restore or out-of-process database import. The bot reports the outcome. For HTTP 403 check API enablement, sharing restrictions and protected tab editors. For HTTP 404 check the spreadsheet ID and access. Failed publishes retry with backoff capped at five minutes. The owner receives a notice after five consecutive failures and on recovery.
+
+For a live check, approve a synthetic player, create a test event, update a reply from Telegram and the Mini App, then reschedule and cancel the event. Check the totals, remarks, frozen names and dates, and removal of the old column. The matrix counts 0.5 as one limited attendee. A dash means unanswered and a dot means ineligible in that section. A player can appear under multiple historical sections, with each event counted once.
 
 ## Telegram reminders and announcements
 

@@ -310,6 +310,16 @@ async def handle_rsvp_prompt(tx, p, msg, text):
 
 async def manual(tx, p, msg):
     text = msg["text"].strip()
+    if not msg["callback"] and text == "/sync":
+        require(allowed(p, "manage"))
+        if not tx.cfg.sheets_enabled:
+            return "Google Sheets sync is disabled.", []
+        await tx.run("UPDATE sheet_sync SET revision=revision+1")
+        await tx.run(
+            "INSERT OR REPLACE INTO sheet_requests SELECT ?,revision FROM sheet_sync",
+            p["id"],
+        )
+        return "Attendance refresh queued. I’ll report the result here.", []
     if not msg["callback"] and text.startswith(("/start ", "/join ")):
         await apply(tx, p, Redeem(kind="redeem", code=text.split(maxsplit=1)[1]))
         return copy_text("general.joined"), []

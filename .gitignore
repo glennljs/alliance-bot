@@ -9,6 +9,7 @@ __pycache__/
 *.backup*
 *.enc
 *.key
+alliance-bot-google-key.json
 backups/
 node_modules/
 dist/

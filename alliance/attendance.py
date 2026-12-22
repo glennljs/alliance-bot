@@ -223,6 +223,58 @@ def event_players(data, event):
     ]
 
 
+async def load_team(tx, data, admin=False, viewer_id=None):
+    data["settings"] = await tx.one(
+        "SELECT grouping,version FROM settings WHERE id=1"
+    )
+    data["events"] = await tx.rows("SELECT * FROM events ORDER BY start")
+    data["groups"] = await tx.rows("SELECT * FROM groups ORDER BY name")
+    players = await tx.rows(
+        """SELECT id,name,role,gender,aliases,active,version,CASE WHEN ? THEN tg END AS telegram_id FROM players WHERE ?
+        OR role IN ('member','admin') OR (role='guest' AND EXISTS
+        (SELECT 1 FROM invites WHERE player=players.id AND revoked=0)) ORDER BY name""",
+        admin,
+        admin,
+    )
+    by_id = {row["id"]: row for row in players}
+    for row in players:
+        aliases = json.loads(row.pop("aliases"))
+        row.update(groups=[], events=[])
+        if row["role"] in ("member", "admin") or (
+            admin and row["role"] == "suspended"
+        ):
+            row["aliases"] = aliases
+    for registration in await tx.rows(
+        "SELECT player,name,gender FROM registrations WHERE status='submitted'"
+    ):
+        row = by_id.get(registration["player"])
+        if not row:
+            continue
+        if admin and row["role"] in ("pending", "guest"):
+            row.update(name=registration["name"], registration_status="submitted")
+            if registration["gender"]:
+                row["gender"] = registration["gender"]
+    for m in await tx.rows("SELECT * FROM memberships"):
+        if m["player"] in by_id:
+            by_id[m["player"]]["groups"].append(m["group_id"])
+    for i in await tx.rows("SELECT id,event,player FROM invites WHERE revoked=0"):
+        if i["player"] in by_id:
+            by_id[i["player"]]["events"].append(i["event"])
+        if admin:
+            data["invites"].append(i)
+    data["players"] = players
+    await attach_history(tx, data["events"])
+    eligible = {
+        e["id"]: {player["id"] for player in event_players(data, e)}
+        for e in data["events"]
+    }
+    data["replies"] = [
+        r
+        for r in await tx.rows("SELECT * FROM rsvps")
+        if r["player"] == viewer_id or r["player"] in eligible[r["event"]]
+    ]
+
+
 async def snapshot(tx, p):
     require(allowed(p, "reply"))
     await freeze_due(tx)
@@ -244,55 +296,7 @@ async def snapshot(tx, p):
             "SELECT title,connected,generation FROM reminder_settings WHERE id=1"
         )
     if team:
-        data["settings"] = await tx.one(
-            "SELECT grouping,version FROM settings WHERE id=1"
-        )
-        data["events"] = await tx.rows("SELECT * FROM events ORDER BY start")
-        data["groups"] = await tx.rows("SELECT * FROM groups ORDER BY name")
-        players = await tx.rows(
-            """SELECT id,name,role,gender,aliases,active,version,CASE WHEN ? THEN tg END AS telegram_id FROM players WHERE ?
-            OR role IN ('member','admin') OR (role='guest' AND EXISTS
-            (SELECT 1 FROM invites WHERE player=players.id AND revoked=0)) ORDER BY name""",
-            admin,
-            admin,
-        )
-        by_id = {row["id"]: row for row in players}
-        for row in players:
-            aliases = json.loads(row.pop("aliases"))
-            row.update(groups=[], events=[])
-            if row["role"] in ("member", "admin") or (
-                admin and row["role"] == "suspended"
-            ):
-                row["aliases"] = aliases
-        for registration in await tx.rows(
-            "SELECT player,name,gender FROM registrations WHERE status='submitted'"
-        ):
-            row = by_id.get(registration["player"])
-            if not row:
-                continue
-            if admin and row["role"] in ("pending", "guest"):
-                row.update(name=registration["name"], registration_status="submitted")
-                if registration["gender"]:
-                    row["gender"] = registration["gender"]
-        for m in await tx.rows("SELECT * FROM memberships"):
-            if m["player"] in by_id:
-                by_id[m["player"]]["groups"].append(m["group_id"])
-        for i in await tx.rows("SELECT id,event,player FROM invites WHERE revoked=0"):
-            if i["player"] in by_id:
-                by_id[i["player"]]["events"].append(i["event"])
-            if admin:
-                data["invites"].append(i)
-        data["players"] = players
-        await attach_history(tx, data["events"])
-        eligible = {
-            e["id"]: {player["id"] for player in event_players(data, e)}
-            for e in data["events"]
-        }
-        data["replies"] = [
-            r
-            for r in await tx.rows("SELECT * FROM rsvps")
-            if r["player"] == p["id"] or r["player"] in eligible[r["event"]]
-        ]
+        await load_team(tx, data, admin, p["id"])
     else:
         data["events"] = await tx.rows(
             """SELECT e.* FROM events e JOIN invites i ON i.event=e.id
