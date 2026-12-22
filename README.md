@@ -160,13 +160,15 @@ ngrok http 8000 --inspect=false
 uv run uvicorn alliance.api:create_app --factory --host 127.0.0.1 --port 8000 --workers 1 --no-access-log
 ```
 
-5. In another shell at the repo root run the following. Expect a healthy response and HTTP 403 from the unsigned POST. The setup command registers the secret-protected webhook, sets the default Mini App menu and verifies the URL via getWebhookInfo. It retains pending updates. Restart the server and rerun setup after changing origin or secret. Never run polling alongside this webhook.
+5. In another shell at the repo root run the following. Expect a healthy response and HTTP 403 from the unsigned POST. The setup command registers the secret-protected webhook, sets the default slash commands and Mini App menu and verifies the URL via getWebhookInfo. It retains pending updates. Restart the server and rerun setup after changing origin or secret. Never run polling alongside this webhook.
 
 ```sh
 curl -fsS http://127.0.0.1:8000/healthz
 curl -i -X POST http://127.0.0.1:8000/telegram/webhook
 uv run python -m alliance.cli setup
 ```
+
+Run `uv run python -m alliance.cli commands` to refresh only the default slash commands without changing the webhook or Mini App button.
 
 The only static mount is `/app/` from web/dist. The [Telegram launch signature](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) is checked server-side, with a five-minute freshness window. The app keeps a one-hour bearer session in memory. The database stores its digest. Every request resolves current access again. No public login or development bypass. Use the Telegram menu, including on desktop. In-app paths such as `/app/?event=1` and `/app/?page=Events` select authorized records only.
 

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from aiogram import Bot
-from aiogram.types import MenuButtonWebApp, WebAppInfo
+from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
 from cryptography.fernet import Fernet
 from sqlalchemy.engine import make_url
 
@@ -121,6 +121,25 @@ def restore(src, dest, key):
 async def telegram(action):
     cfg = Settings()
     async with Bot(cfg.telegram_bot_token) as bot:
+        if action in ("setup", "commands"):
+            await bot.set_my_commands(
+                commands=[
+                    BotCommand(command=name, description=description)
+                    for name, description in [
+                        ("start", "Open Alliance"),
+                        ("events", "Browse events and RSVP"),
+                        ("settings", "Edit your display name, aliases, or gender"),
+                        ("register", "Apply to join the team or check your application"),
+                        ("join", "Use a guest invite code to join an event"),
+                        ("admin", "Review registrations and manage player profiles"),
+                        ("cancel", "Exit the current setup or profile edit"),
+                    ]
+                ]
+            )
+            print("Default Telegram commands updated.")
+            if action == "commands":
+                return
+
         url = cfg.public_base_url + "/telegram/webhook"
         if action == "setup":
             await bot.set_webhook(
@@ -151,7 +170,7 @@ async def telegram(action):
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="action", required=True)
-    for action in ["seed", "setup", "remove"]:
+    for action in ["seed", "setup", "commands", "remove"]:
         sub.add_parser(action)
     for action in ["key", "backup", "restore"]:
         cmd = sub.add_parser(action)
