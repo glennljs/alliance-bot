@@ -605,6 +605,7 @@ async def test_personality_preserves_pending_chat_and_guided_rsvp(
     "identifier,label,category,receipt",
     [
         ("ragebait", "😈 Ragebait", "warm-up", "history books"),
+        ("excessive_emojis", "🤩 Excessive Emojis", "🥁🥁🥁", "💾✅✨"),
         ("sg_xmm", "🎀 SG XMM", "looking for ah", "okieee"),
         ("nonchalant", "🗿 Nonchalant", "which kind", "Yes · Training"),
         (

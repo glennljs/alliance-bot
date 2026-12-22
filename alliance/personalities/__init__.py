@@ -5,12 +5,15 @@ from contextvars import ContextVar
 
 from .base import Personality, registry
 from .default import DEFAULT
+from .excessive_emojis import EXCESSIVE_EMOJIS
 from .gaslighter import GASLIGHTER
 from .nonchalant import NONCHALANT
 from .ragebait import RAGEBAIT
 from .sg_xmm import SG_XMM
 
-PERSONALITIES = registry(DEFAULT, RAGEBAIT, SG_XMM, NONCHALANT, GASLIGHTER)
+PERSONALITIES = registry(
+    DEFAULT, RAGEBAIT, SG_XMM, NONCHALANT, GASLIGHTER, EXCESSIVE_EMOJIS
+)
 _current = ContextVar("personality", default=DEFAULT)
 
 
