@@ -144,13 +144,16 @@ docker run --rm --read-only \
 
 The additional calls are read-only: Telegram `getMe` and OpenRouter `GET /api/v1/key`. No messages, polling, webhook changes or model completions are made. The command reports pass/fail without printing keys, response bodies or credential-bearing URLs; nonzero exit means validation failed. An absent optional OpenRouter key is reported as skipped, not verified. This does not prove model permissions/credit, public HTTPS reachability, or webhook-secret agreement with Telegram. Verify end-to-end webhook delivery separately using a development bot before production cutover; `setup` changes Telegram configuration and is not part of this read-only check.
 
-For the non-Infisical alternative, build the default target and use the same checks with your private `deploy.env`:
+For the non-Infisical alternative, use Compose so validation uses exactly the same env-file quoting/interpolation as deployment:
 
 ```sh
-docker build -t alliance-config-check .
-docker run --rm --read-only --env-file deploy.env \
-  alliance-config-check python -m alliance.check_config --check-services
+export ALLIANCE_ENV_FILE=deploy.env
+docker compose build alliance
+docker compose run --rm --no-deps -T alliance \
+  python -m alliance.check_config --check-services
 ```
+
+Unlike the isolated Infisical test above, this attaches the service's configured volume; the validator does not open SQLite or run migrations. It does not start the bot or publish service ports. Do not substitute `docker run --env-file deploy.env` if the file uses Compose quoting or variable interpolation: Docker's env-file parser handles those differently.
 
 **Lifecycle and acceptance checks:**
 

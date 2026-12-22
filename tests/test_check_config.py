@@ -40,6 +40,28 @@ def test_bad_input_is_redacted(configured, monkeypatch, capsys):
     assert "bad-sensitive-token" not in output
 
 
+@pytest.mark.parametrize("key,value", [
+    ("DATABASE_URL", "not-a-url-sensitive"),
+    ("TIMEZONE", "not-a-timezone-sensitive"),
+])
+def test_invalid_storage_config_is_redacted(configured, monkeypatch, capsys, key, value):
+    monkeypatch.setenv(key, value)
+    assert main([]) == 1
+    output = capsys.readouterr().out
+    assert "Invalid DATABASE_URL or TIMEZONE" in output
+    assert value not in output
+
+
+def test_malformed_telegram_response_fails(configured, monkeypatch, capsys):
+    original_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: original_client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True})),
+        **kwargs,
+    ))
+    assert main(["--check-services"]) == 1
+    assert "Telegram: FAILED" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("status", [200, 401, 500])
 def test_read_only_service_checks(configured, monkeypatch, capsys, status):
     calls = []
@@ -47,7 +69,7 @@ def test_read_only_service_checks(configured, monkeypatch, capsys, status):
     def reply(request):
         calls.append(request)
         if request.url.host == "api.telegram.org":
-            return httpx.Response(status, json={"ok": status == 200, "result": {"id": 123456}})
+            return httpx.Response(status, json={"ok": status == 200, "result": {"id": 123456, "is_bot": True}})
         return httpx.Response(status, json={"data": {"label": "private-key-label"}})
 
     original_client = httpx.Client

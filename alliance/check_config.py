@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import httpx
 from pydantic import ValidationError
+from sqlalchemy.exc import ArgumentError
 
 from .core import Settings
 
@@ -25,7 +26,7 @@ def main(argv=None):
         fields = sorted({str(item["loc"][0]) for item in error.errors()})
         print("Missing or invalid settings: " + ", ".join(fields))
         return 1
-    except (ValueError, ZoneInfoNotFoundError):
+    except (ValueError, ZoneInfoNotFoundError, ArgumentError):
         print("Invalid DATABASE_URL or TIMEZONE; values suppressed.")
         return 1
     print("Configuration valid; secret values suppressed. No database or workers started.")
@@ -53,7 +54,10 @@ def main(argv=None):
                 response.raise_for_status()
                 payload = response.json()
                 valid = isinstance(payload, dict) and (
-                    payload.get("ok") is True if name == "Telegram"
+                    (payload.get("ok") is True
+                     and isinstance(payload.get("result"), dict)
+                     and type(payload["result"].get("id")) is int
+                     and payload["result"].get("is_bot") is True) if name == "Telegram"
                     else isinstance(payload.get("data"), dict)
                 )
                 if not valid:
