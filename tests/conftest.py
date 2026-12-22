@@ -89,3 +89,32 @@ async def create(api, h, hour=10):
             location="Park",
         )
     ).json()["event"]
+
+
+@pytest.fixture
+def synthetic_voice(monkeypatch):
+    from alliance.personalities import DEFAULT, PERSONALITIES, Personality, registry
+
+    voice = Personality(
+        "test",
+        "Test",
+        "Use the synthetic test voice.",
+        {
+            "profile.personality_saved": "Selected {label}",
+            "profile.name": "Test name prompt",
+            "profile.notification": "Test edit.",
+            "general.confirm": "Accept",
+            "registration.name": "Test registration prompt",
+            "registration.approved": "Test approval. Open /events.",
+            "admin.title": "Test admin",
+            "events.choose_category": "Test category",
+            "rsvp.saved": "Test receipt {answer} for {event}",
+            "rsvp.limited": "Test limited",
+            "rsvp.prompt": " Test remark prompt. Use /cancel.",
+            "reminders.view": "Test view",
+            "reminders.automatic": "Test reminder {title}",
+        },
+        examples={key: f"Test {key}" for key in DEFAULT.examples},
+    )
+    monkeypatch.setitem(PERSONALITIES, voice.id, registry(DEFAULT, voice)[voice.id])
+    return voice

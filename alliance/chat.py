@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from contextlib import ExitStack
 from datetime import datetime
 from typing import get_args
 
@@ -31,20 +32,33 @@ from .core import Problem, allowed, now, require
 from .drafts import RSVP_LABELS, clock_time, event_name, when
 from .history import local_time
 from .overview import turnout
+from .personalities import DEFAULT, copy_text, recipient, using
 from .roster import Redeem
 
-TEAM_CHANGED = "Team details changed while I was working on that. Send your request again and I’ll use the latest details."
 RSVP_PROMPT_HEADER = "Limited RSVP for "
 EVENT_CATEGORIES = (*get_args(EventType), "All")
-BACK_TO_EVENTS = [("Back to events", "category")]
+
+
+def back_to_events():
+    return [(copy_text("events.back"), "category")]
+
+
 UNEDITABLE_MESSAGE = ("message to edit not found", "message can't be edited")
+
+
 CHAT_ERRORS = {
-    "Access denied": "Please ask a team admin for help with that request.",
-    "Record changed. Reopen the latest version.": "Those details have changed. Open /events for the latest information before trying again.",
-    "Event cancelled": "That event has been cancelled. Use /events to see what else is on.",
-    "Invitation unavailable": "This guest invitation is unavailable. Ask a team admin to check it.",
-    "Groups changed": "The groups have changed. Send your request again and I’ll check the latest roster.",
+    "Access denied": "errors.access",
+    "Record changed. Reopen the latest version.": "errors.record_changed",
+    "Event cancelled": "errors.cancelled",
+    "Invitation unavailable": "errors.invitation",
+    "Groups changed": "errors.groups",
+    "Approve the registration before granting admin access.": "errors.approve_first",
 }
+
+
+def chat_error(exc):
+    key = CHAT_ERRORS.get(str(exc))
+    return copy_text(key) if key else str(exc)
 
 
 def extract(update: Update, bot_id):
@@ -86,14 +100,22 @@ def extract(update: Update, bot_id):
             else None
         ),
         guided_reply=guided_reply,
-        profile_reply=bool(guided_reply and reply_text.startswith(settings.PROMPT_HEADER)),
+        profile_reply=bool(
+            guided_reply and reply_text.startswith(settings.PROMPT_HEADER)
+        ),
         rsvp_reply=bool(guided_reply and reply_text.startswith(RSVP_PROMPT_HEADER)),
     )
 
 
 def category_picker():
-    return "Choose an event category.", [
-        [(category, f"category:{category}")] for category in EVENT_CATEGORIES
+    return copy_text("events.choose_category"), [
+        [
+            (
+                copy_text("events.all") if category == "All" else category,
+                f"category:{category}",
+            )
+        ]
+        for category in EVENT_CATEGORIES
     ]
 
 
@@ -112,23 +134,26 @@ def menu(data, cfg, page=None, category=None):
     rows = []
     for e in events[page : page + 6]:
         rows.append(
-            [(f"{when(e['start'])} · {e['title']}", f"show:{e['id']}")]
+            [
+                (
+                    copy_text("events.choice", time=when(e["start"]), title=e["title"]),
+                    f"show:{e['id']}",
+                )
+            ]
         )
     nav = []
     if page:
-        nav.append(("Earlier", f"page:{max(0, page - 6)}{category_suffix}"))
+        nav.append(
+            (copy_text("general.earlier"), f"page:{max(0, page - 6)}{category_suffix}")
+        )
     if len(events) > page + 6:
-        nav.append(("Later", f"page:{page + 6}{category_suffix}"))
+        nav.append((copy_text("general.later"), f"page:{page + 6}{category_suffix}"))
     if nav:
         rows.append(nav)
-    text = (
-        "Pick an event to see the details or RSVP."
-        if events
-        else "There are no events to show right now."
-    )
+    text = copy_text("events.pick") if events else copy_text("events.empty")
     if category:
-        text = f"{category} events\n\n{text}"
-        rows.append([("Change category", "category")])
+        text = copy_text("events.category", category=category, text=text)
+        rows.append([(copy_text("events.change_category"), "category")])
     return text, rows
 
 
@@ -136,7 +161,9 @@ def attendance_summary(data, event):
     start, end = event["start"], event["end"]
     prefix = when(start)
     if end:
-        prefix += " – " + (clock_time(end[11:]) if start[:10] == end[:10] else when(end))
+        prefix += " – " + (
+            clock_time(end[11:]) if start[:10] == end[:10] else when(end)
+        )
     prefix += " · " + event["title"]
     if event["event_type"] != event["title"]:
         prefix += " · " + event["event_type"]
@@ -145,18 +172,26 @@ def attendance_summary(data, event):
         prefix += event["description"] + "\n\n"
     if data["role"] == "guest":
         names = event["attendees"]
-        return prefix + f"{len(names)} attending\n" + ", ".join(names)
+        return (
+            prefix + copy_text("events.attending", count=len(names)) + ", ".join(names)
+        )
     if event.get("history", {}).get("estimated"):
-        prefix += "Estimated historical roster\n\n"
+        prefix += copy_text("events.estimated")
     totals = turnout(data, event)
     groups = [
-        (f"{gender} Attending", names)
+        (copy_text("events.gender", gender=gender), names)
         for gender, names in totals.attending_by_gender.items()
         if gender != "Unspecified" or names
     ]
-    groups.extend([("Unavailable", totals.declined), ("Unanswered", totals.unanswered)])
+    groups.extend(
+        [
+            (copy_text("events.unavailable"), totals.declined),
+            (copy_text("events.unanswered"), totals.unanswered),
+        ]
+    )
     sections = [
-        f"{label} ({len(names)}):\n" + (", ".join(sorted(names)) or "None")
+        f"{label} ({len(names)}):\n"
+        + (", ".join(sorted(names)) or copy_text("general.none"))
         for label, names in groups
     ]
     return prefix + totals.summary() + "\n" + "\n\n".join(sections)
@@ -177,26 +212,31 @@ def event_details(data, e):
         part
         for part in [
             RSVP_LABELS[r.get("answer") or ""],
-            f"Arrive {clock_time(r['arrival'])}" if r.get("arrival") else "",
-            f"Leave {clock_time(r['departure'])}" if r.get("departure") else "",
+            copy_text("rsvp.arrival", arrival=clock_time(r["arrival"]))
+            if r.get("arrival")
+            else "",
+            copy_text("rsvp.departure", departure=clock_time(r["departure"]))
+            if r.get("departure")
+            else "",
             r.get("remark"),
         ]
         if part
     )
     return (
         summary
-        + f"\n\nYour RSVP: {own_rsvp}\n\n"
-        + "To add times or a remark, copy and edit this example. "
-        + "Limited (0.5) requires a remark that team members can see.\n\n"
-        + f"RSVP {when(e['start'], include_year=True)} {e['title']} 0.5 - Light drills only",
+        + copy_text("rsvp.current", own_rsvp=own_rsvp)
+        + copy_text("rsvp.instructions")
+        + copy_text(
+            "rsvp.example", time=when(e["start"], include_year=True), title=e["title"]
+        ),
         [
             [
-                ("Yes", prefix + "yes"),
-                ("Limited (0.5)", prefix + "limited"),
-                ("No", prefix + "no"),
-                ("Clear RSVP", prefix),
+                (copy_text("rsvp.yes"), prefix + "yes"),
+                (copy_text("rsvp.limited"), prefix + "limited"),
+                (copy_text("rsvp.no"), prefix + "no"),
+                (copy_text("rsvp.clear"), prefix),
             ],
-            BACK_TO_EVENTS,
+            back_to_events(),
         ],
     )
 
@@ -206,7 +246,7 @@ async def rsvp_view(tx, p, event_id, *, receipt=None, reply_version=None):
     event = next((e for e in data["events"] if e["id"] == event_id), None)
     require(
         event and not event["cancelled"],
-        "That event is unavailable. Open /events to see what’s on.",
+        copy_text("errors.unavailable"),
     )
     text, buttons = event_details(data, event)
     if receipt:
@@ -235,9 +275,7 @@ async def prompt_rsvp_remark(tx, p, reply):
         tx, p, registration.RSVP_REMARK_STEP, reply.model_dump()
     )
     return (
-        RSVP_PROMPT_HEADER + event_name(event)
-        + "\n\nReply to this message with a remark to save your RSVP. "
-        + "Team members can see it. Use /cancel to exit.",
+        RSVP_PROMPT_HEADER + event_name(event) + copy_text("rsvp.prompt"),
         [],
         {"prompt": token},
     )
@@ -254,15 +292,15 @@ async def handle_rsvp_prompt(tx, p, msg, text):
         return None
     if is_cancel:
         await tx.run("DELETE FROM guided_flows WHERE player=?", p["id"])
-        return "Limited RSVP cancelled.", [BACK_TO_EVENTS]
+        return copy_text("rsvp.cancelled"), [back_to_events()]
     require(
         active and current["prompt_message"] == msg["guided_reply"],
-        "That RSVP prompt is out of date. Open /events and tap Limited (0.5) again.",
+        copy_text("errors.rsvp_stale"),
         409,
     )
     require(
         0 < len(text) <= 240,
-        "Reply to the RSVP prompt with a remark of 1 to 240 characters.",
+        copy_text("errors.remark_length"),
         422,
     )
     result = await save_rsvp(tx, p, Reply(**(current["data"] | {"remark": text})))
@@ -274,7 +312,7 @@ async def manual(tx, p, msg):
     text = msg["text"].strip()
     if not msg["callback"] and text.startswith(("/start ", "/join ")):
         await apply(tx, p, Redeem(kind="redeem", code=text.split(maxsplit=1)[1]))
-        return "You’re in! Open /events to see your event and RSVP.", []
+        return copy_text("general.joined"), []
     reminder = await reminder_menu.handle(tx, p, msg, text)
     if reminder is not None:
         return reminder
@@ -291,7 +329,7 @@ async def manual(tx, p, msg):
     if guided is not None:
         return guided
     if not allowed(p, "reply"):
-        return "Your access is suspended. Please contact a team admin.", []
+        return copy_text("errors.suspended"), []
     if msg["callback"]:
         command, *args = text.split(":")
         if command in ("confirm", "discard"):
@@ -331,7 +369,7 @@ async def manual(tx, p, msg):
             category = args[0] if args else None
             require(
                 category is None or category in EVENT_CATEGORIES,
-                "Choose a category in /events.",
+                copy_text("errors.category"),
             )
             data = await snapshot(tx, p)
             return (
@@ -340,16 +378,14 @@ async def manual(tx, p, msg):
             )
         if command in ("show", "notice"):
             return await rsvp_view(tx, p, int(args[0]))
-        raise Problem(
-            "That button is out of date. Open /events for the latest options."
-        )
+        raise Problem(copy_text("errors.button"))
     if text == "/events":
         return category_picker()
     if text == "/start":
         data = await snapshot(tx, p)
         return (*menu(data, tx.cfg), dict(page=None))
     return (
-        "Open /events to find an event and RSVP. You can add times and remarks in Alliance.",
+        copy_text("general.help"),
         [],
     )
 
@@ -424,6 +460,11 @@ async def show_typing(bot: Bot, chat_id: int):
 
 
 async def process_one(db, bot: Bot | None = None):
+    with ExitStack() as scope:
+        return await _process_one(db, bot, scope)
+
+
+async def _process_one(db, bot, scope):
     async with db.transaction() as tx:
         await tx.run(
             "UPDATE proposals SET actions=NULL,status='expired' WHERE expires<=? AND status='pending'",
@@ -454,6 +495,8 @@ async def process_one(db, bot: Bot | None = None):
                 return True
         else:
             p = await tx.identify(msg["tg"], msg["name"])
+        personality = await recipient(tx, msg["tg"])
+        scope.enter_context(using(personality))
         linking = "link_chat" in msg
         use_model = (
             not linking
@@ -491,12 +534,12 @@ async def process_one(db, bot: Bot | None = None):
                 # A late tap or invalid reply must not replace a screen that already moved on.
                 menu_message = None
                 response = (
-                    CHAT_ERRORS.get(str(exc), str(exc))
+                    chat_error(exc)
                     if isinstance(exc, Problem)
                     else (
-                        "I couldn’t save those changes. Send the request again to get a fresh draft."
+                        copy_text("errors.save")
                         if msg["callback"] and msg["text"].startswith("confirm:")
-                        else "I couldn’t complete that. Open /events for the latest RSVP options."
+                        else copy_text("errors.manual")
                     ),
                     [],
                 )
@@ -531,14 +574,15 @@ async def process_one(db, bot: Bot | None = None):
                 ctx["history"],
                 ctx["pending"],
                 lambda messages, options: hybrid.complete(db.cfg, messages, options),
+                personality=personality,
             )
     except Problem as exc:
-        failure = CHAT_ERRORS.get(str(exc), str(exc))
+        failure = chat_error(exc)
     except Exception as exc:
         logging.getLogger(__name__).warning(
             "Hybrid request failed (%s)", type(exc).__name__
         )
-        failure = "I couldn’t complete that request. Try sending it again, or use /events to RSVP."
+        failure = copy_text("errors.chat")
     finally:
         if typing is not None:
             typing.cancel()
@@ -549,7 +593,7 @@ async def process_one(db, bot: Bot | None = None):
         ):
             return True
         current = await tx.one("SELECT * FROM players WHERE tg=?", msg["tg"])
-        reply = (TEAM_CHANGED, [])
+        reply = (copy_text("errors.team_changed"), [])
         if (
             current
             and allowed(current, "reply")
@@ -611,7 +655,7 @@ async def refresh_view(tx, tg, body):
                 return False
             pending = stored["pending"]
         if not conversation.response_current(data, pending, view["hybrid"]):
-            body.update(text=TEAM_CHANGED, buttons=[])
+            body.update(text=copy_text("errors.team_changed"), buttons=[])
         elif view.get("draft_series"):
             row = await tx.one(
                 "SELECT draft_message FROM recent WHERE player=?", player["id"]
@@ -626,12 +670,12 @@ async def refresh_view(tx, tg, body):
         if not event:
             return False
         if event["cancelled"]:
-            text = f"{event_name(event)} has been cancelled. Open /events to see what else is on."
-            buttons = [BACK_TO_EVENTS]
+            text = copy_text("events.cancelled", event=event_name(event))
+            buttons = [back_to_events()]
         else:
             text, buttons = event_details(data, event)
             if event["version"] != view["version"]:
-                text = "Here are the latest event details.\n\n" + text
+                text = copy_text("events.latest") + text
             elif view.get("receipt") and any(
                 reply["event"] == event["id"]
                 and reply["player"] == data["me"]
@@ -683,7 +727,7 @@ async def retire_draft(bot, tg, message_id):
         await bot.edit_message_text(
             chat_id=tg,
             message_id=message_id,
-            text="This draft was replaced by a newer version.",
+            text=copy_text("drafts.replaced"),
             reply_markup=None,
         )
     except TelegramAPIError:
@@ -691,6 +735,11 @@ async def retire_draft(bot, tg, message_id):
 
 
 async def deliver_one(db, bot: Bot):
+    with ExitStack() as scope:
+        return await _deliver_one(db, bot, scope)
+
+
+async def _deliver_one(db, bot, scope):
     async with db.transaction() as tx:
         # A retry must finish before a newer edit can change the same menu.
         job = await tx.one(
@@ -705,8 +754,16 @@ async def deliver_one(db, bot: Bot):
             return False
         body = json.loads(job["body"])
         notice = body.get("notice", {})
+        style = (
+            DEFAULT
+            if notice.get("channel") == "group"
+            else await recipient(tx, job["tg"])
+        )
+        scope.enter_context(using(style))
         tracked = "run" in notice
         if tracked:
+            if notice["channel"] == "private":
+                body["buttons"] = reminders.notice_buttons(notice["event"])
             body["text"] = await reminders.render(tx, job["tg"], notice)
             if not body["text"]:
                 await reminders.outcome(tx, notice, "skipped")

@@ -11,17 +11,28 @@ from .attendance import snapshot
 from .core import allowed, digest, now, require
 from .drafts import build, calendar, event_name
 from .history import local_time
-from .registration import ADMIN_MENU
+from .personalities import copy_text
+from .registration import admin_menu_row
 
-MODES = {
-    "private": "Private",
-    "group": "Group",
-    "both": "Private + Group",
-    "off": "Off",
-}
-AUDIENCES = {"attending": "Yes and Limited", "all": "All eligible players"}
-STALE = "These settings have changed. Reopen /admin."
-GROUP_MENU = [("Announcement group", "rem:group")]
+
+def modes():
+    return {
+        "private": copy_text("reminders.private"),
+        "group": copy_text("reminders.group"),
+        "both": copy_text("reminders.both"),
+        "off": copy_text("reminders.off"),
+    }
+
+
+def audiences():
+    return {
+        "attending": copy_text("reminders.attending"),
+        "all": copy_text("reminders.all"),
+    }
+
+
+def group_menu_row():
+    return [(copy_text("admin.group"), "rem:group")]
 
 
 def group_update(update):
@@ -98,8 +109,8 @@ async def link_request(tx, msg):
 async def propose_link(tx, msg, title):
     if not title:
         return (
-            "Couldn’t verify group access. Check the bot can post and retry the link command.",
-            [GROUP_MENU],
+            copy_text("errors.verify"),
+            [group_menu_row()],
         )
     token = secrets.token_urlsafe(12)
     await tx.run(
@@ -109,8 +120,11 @@ async def propose_link(tx, msg, title):
         title,
     )
     return (
-        f"Use {title} ({msg['link_chat']}) for all team announcements?",
-        [[("Confirm group", f"rem:save:{token}")], [("Cancel", "rem:cancel")]],
+        copy_text("reminders.link_prompt", title=title, link_chat=msg["link_chat"]),
+        [
+            [(copy_text("reminders.confirm_link"), f"rem:save:{token}")],
+            [(copy_text("general.cancel"), "rem:cancel")],
+        ],
     )
 
 
@@ -120,48 +134,60 @@ async def history(tx):
            LEFT JOIN events e ON r.event=e.id LEFT JOIN players p ON p.id=r.actor
            ORDER BY r.id DESC LIMIT 8"""
     )
-    lines = ["Recent reminders"] if rows else ["No reminders yet."]
+    lines = [copy_text("reminders.recent")] if rows else [copy_text("reminders.empty")]
     labels = {
-        "auto": "24-hour reminder",
-        "remind": "RSVP",
-        "notify": "Update",
-        "test": "Test",
+        "auto": copy_text("reminders.auto"),
+        "remind": copy_text("reminders.rsvp"),
+        "notify": copy_text("reminders.update_label"),
+        "test": copy_text("reminders.test"),
     }
     for r in rows:
         due = datetime.fromtimestamp(r["due"], tx.cfg.zone)
         pending = r["total"] - r["sent"] - r["failed"] - r["skipped"]
-        line = (
-            f"{r['title'] or 'Announcement group'} · {labels[r['kind']]} · {r['name'] or 'Automatic'}\n"
-            f"{due:%d %b %Y %H:%M} · {r['destination']}"
+        line = copy_text(
+            "reminders.history_entry",
+            title=r["title"] or copy_text("admin.group"),
+            kind=labels[r["kind"]],
+            actor=r["name"] or copy_text("reminders.scheduler"),
+            due=due.strftime("%d %b %Y %H:%M"),
+            destination=r["destination"],
         )
         if r["mode"] != "group":
-            line += (
-                f"\nDMs · {r['sent']} sent, {r['failed']} failed, "
-                f"{r['skipped']} skipped, {pending} pending"
+            line += copy_text(
+                "reminders.counts",
+                sent=r["sent"],
+                failed=r["failed"],
+                skipped=r["skipped"],
+                pending=pending,
             )
         if r["group_status"]:
-            line += f"\nGroup · {r['group_status']}"
+            line += copy_text("reminders.status", group_status=r["group_status"])
         lines.append(line)
-    return "\n\n".join(lines), [[("Refresh", "rem:history")], ADMIN_MENU]
+    return "\n\n".join(lines), [
+        [(copy_text("general.refresh"), "rem:history")],
+        admin_menu_row(),
+    ]
 
 
 def preferences(config):
     version = config["version"]
-    rows = [[(label, f"rem:mode:{value}:{version}")] for value, label in MODES.items()]
+    rows = [
+        [(label, f"rem:mode:{value}:{version}")] for value, label in modes().items()
+    ]
     rows.extend(
         [
             [(label, f"rem:audience:{value}:{version}")]
-            for value, label in AUDIENCES.items()
+            for value, label in audiences().items()
         ]
     )
-    text = (
-        f"24-hour reminders · {MODES[config['mode']]}\n"
-        f"Private audience · {AUDIENCES[config['audience']]}\n"
-        "Group announcements go out regardless of attendance."
+    text = copy_text(
+        "reminders.preferences",
+        mode=modes()[config["mode"]],
+        audience=audiences()[config["audience"]],
     )
     if not config["connected"] and config["mode"] in ("both", "group"):
-        text += "\nGroup delivery unavailable. Link the announcement group in /admin."
-    return text, [*rows, ADMIN_MENU]
+        text += copy_text("reminders.unavailable")
+    return text, [*rows, admin_menu_row()]
 
 
 async def group_menu(tx, actor, action, args, config):
@@ -171,15 +197,30 @@ async def group_menu(tx, actor, action, args, config):
     if action == "group":
         rows = []
         if owner:
-            rows.append([("Replace group" if title else "Link group", "rem:link")])
+            rows.append(
+                [
+                    (
+                        copy_text("reminders.replace")
+                        if title
+                        else copy_text("reminders.link"),
+                        "rem:link",
+                    )
+                ]
+            )
             if title:
-                rows.append([("Unlink group", f"rem:unlink:{version}")])
+                rows.append([(copy_text("reminders.unlink"), f"rem:unlink:{version}")])
             if config["connected"]:
-                rows.append([("Test message", f"rem:test:{version}")])
-        status = "Connected" if config["connected"] else "Unavailable"
-        text = f"{title} · {status}" if title else "No announcement group linked."
-        return text, [*rows, ADMIN_MENU]
-    require(owner, "Only the configured owner can manage the announcement group.")
+                rows.append(
+                    [(copy_text("reminders.test_button"), f"rem:test:{version}")]
+                )
+        status = (
+            copy_text("reminders.connected")
+            if config["connected"]
+            else copy_text("reminders.disconnected")
+        )
+        text = f"{title} · {status}" if title else copy_text("reminders.no_group")
+        return text, [*rows, admin_menu_row()]
+    require(owner, copy_text("errors.group_owner"))
     if action == "link":
         token = secrets.token_urlsafe(12)
         await tx.run(
@@ -188,21 +229,20 @@ async def group_menu(tx, actor, action, args, config):
             now() + 600,
         )
         return (
-            "Add the bot to the group. Send this command there within 10 minutes, then confirm here.\n\n"
-            f"/link@BotUsername {token}",
-            [[("Cancel", "rem:cancel")]],
+            copy_text("reminders.link_instructions") + f"/link@BotUsername {token}",
+            [[(copy_text("general.cancel"), "rem:cancel")]],
             dict(link=True),
         )
     if action == "cancel":
         await tx.run("DELETE FROM group_link")
-        return "Group setup cancelled.", [GROUP_MENU]
+        return copy_text("reminders.cancelled"), [group_menu_row()]
     if action == "save":
         link = await tx.one(
             "SELECT * FROM group_link WHERE token=? AND expires>? AND chat IS NOT NULL",
             digest(args[0]),
             now(),
         )
-        require(link, "This link expired. Start again in /admin.")
+        require(link, copy_text("errors.link"))
         await tx.run(
             """UPDATE reminder_settings SET chat=?,title=?,connected=1,
                        generation=generation+1,version=version+1""",
@@ -211,28 +251,32 @@ async def group_menu(tx, actor, action, args, config):
         )
         await tx.run("DELETE FROM group_link")
         await tx.audit(actor, "link_group", link["chat"])
-        return f"Connected to {link['title']}.", [GROUP_MENU]
-    require(title and args == [str(version)], STALE)
+        return copy_text("reminders.linked", title=link["title"]), [group_menu_row()]
+    require(title and args == [str(version)], copy_text("errors.preferences"))
     if action in ("unlink", "test"):
-        label = "Unlink" if action == "unlink" else "Send test message to"
-        return f"{label} {title}?", [
-            [("Confirm", f"rem:do_{action}:{version}")],
-            GROUP_MENU,
+        label = (
+            copy_text("reminders.unlink_action")
+            if action == "unlink"
+            else copy_text("reminders.send_test")
+        )
+        return copy_text("reminders.action", action=label, title=title), [
+            [(copy_text("general.confirm"), f"rem:do_{action}:{version}")],
+            group_menu_row(),
         ]
     if action == "do_unlink":
         await tx.run("""UPDATE reminder_settings SET chat=NULL,title=NULL,connected=0,
                         generation=generation+1,version=version+1""")
         await tx.run("DELETE FROM group_link")
         await tx.audit(actor, "unlink_group", config["chat"])
-        return "Announcement group unlinked.", [GROUP_MENU]
-    require(action == "do_test" and config["connected"], STALE)
+        return copy_text("reminders.unlinked"), [group_menu_row()]
+    require(
+        action == "do_test" and config["connected"], copy_text("errors.preferences")
+    )
     await tx.run("UPDATE reminder_settings SET version=version+1")
     await reminders.enqueue(
         tx, config, {}, "test", now(), "group", None, {}, actor=actor["id"]
     )
-    return "Test announcement queued. Check Reminder history for delivery.", [
-        GROUP_MENU
-    ]
+    return copy_text("reminders.queued"), [group_menu_row()]
 
 
 async def manual(tx, actor, action, args):
@@ -242,7 +286,8 @@ async def manual(tx, actor, action, args):
     ctx = await conversation.state(tx, actor, data)
     if action in ("switch", "back"):
         require(
-            ctx.get("token") == args[0] and ctx.get("pending"), conversation.STALE_DRAFT
+            ctx.get("token") == args[0] and ctx.get("pending"),
+            copy_text("errors.draft"),
         )
         cmd = ctx["pending"]["actions"][0]
         require(cmd["kind"] == "remind")
@@ -258,11 +303,13 @@ async def manual(tx, actor, action, args):
             for e in upcoming[page : page + 8]
         ]
         if page:
-            rows.append([("Earlier", f"rem:events:{max(0, page - 8)}")])
+            rows.append(
+                [(copy_text("general.earlier"), f"rem:events:{max(0, page - 8)}")]
+            )
         if len(upcoming) > page + 8:
-            rows.append([("More", f"rem:events:{page + 8}")])
+            rows.append([(copy_text("general.more"), f"rem:events:{page + 8}")])
         return (
-            "Choose an event to request RSVPs." if rows else "No upcoming events."
+            copy_text("reminders.choose") if rows else copy_text("reminders.no_events")
         ), rows
     if action == "switch":
         event_id = cmd["event"]
@@ -276,7 +323,7 @@ async def manual(tx, actor, action, args):
         event_id, version = map(int, args)
         require(
             any(e["id"] == event_id and e["version"] == version for e in events),
-            "This event changed. Open /remind again.",
+            copy_text("errors.reminder_event"),
         )
         item = dict(channel="private", audience="everyone")
     entry = next(i for i, e in enumerate(events, 1) if e["id"] == event_id)
@@ -295,7 +342,7 @@ async def handle(tx, actor, msg, text):
         action, args = "events", []
     else:
         return
-    require(allowed(actor, "manage"), "Only team admins can manage reminders.")
+    require(allowed(actor, "manage"), copy_text("errors.reminder_access"))
     if action in ("events", "pick", "switch", "back"):
         return await manual(tx, actor, action, args)
     if action == "history":
@@ -303,11 +350,14 @@ async def handle(tx, actor, msg, text):
     config = await reminders.settings(tx)
     if action in ("mode", "audience"):
         value, version = args
-        require(version == str(config["version"]), STALE)
-        require(value in (MODES if action == "mode" else AUDIENCES), STALE)
+        require(version == str(config["version"]), copy_text("errors.preferences"))
+        require(
+            value in (modes() if action == "mode" else audiences()),
+            copy_text("errors.preferences"),
+        )
         require(
             value != "group" or config["connected"],
-            "Link the announcement group first.",
+            copy_text("errors.link_first"),
         )
         await tx.run(
             f"UPDATE reminder_settings SET {action}=?,version=version+1", value

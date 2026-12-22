@@ -4,6 +4,7 @@ import json
 import unicodedata
 
 from .core import require
+from .personalities import copy_text, recipient, using
 
 GENDERS = ("Male", "Female")
 MAX_ALIASES = 5
@@ -18,7 +19,7 @@ def clean(text, limit):
     value = " ".join(text.split())
     require(
         1 <= len(value) <= limit and all(c.isprintable() for c in value),
-        f"Enter between 1 and {limit} characters on one line.",
+        copy_text("errors.length", limit=limit),
         422,
     )
     return value
@@ -28,15 +29,19 @@ def profile_values(player, name, gender, aliases):
     if name != player["name"]:
         name = clean(name, 60)
     require(
-        gender == player["gender"] or gender in GENDERS, "Choose Male or Female.", 422
+        gender == player["gender"] or gender in GENDERS, copy_text("errors.gender"), 422
     )
     aliases = json.loads(player["aliases"]) if aliases is None else aliases
     aliases = [clean(alias, 60) for alias in aliases]
     aliases = [alias for alias in aliases if name_key(alias) != name_key(name)]
-    require(len(aliases) <= MAX_ALIASES, f"Use up to {MAX_ALIASES} aliases.", 422)
+    require(
+        len(aliases) <= MAX_ALIASES,
+        copy_text("errors.alias_limit", limit=MAX_ALIASES),
+        422,
+    )
     require(
         len({name_key(alias) for alias in aliases}) == len(aliases),
-        "Use each alias only once.",
+        copy_text("errors.alias_unique"),
         422,
     )
     return dict(name=name, gender=gender, aliases=json.dumps(aliases))
@@ -51,9 +56,10 @@ async def record_edit(tx, actor, player, values):
 
     from .chat import access_stamp
 
-    message = "A team admin updated your Alliance profile."
-    if player["role"] != "suspended":
-        message += " Open /settings to review it."
+    with using(await recipient(tx, player["tg"])):
+        message = copy_text("profile.notification")
+        if player["role"] != "suspended":
+            message += copy_text("profile.review")
     body = dict(
         text=message,
         buttons=[],

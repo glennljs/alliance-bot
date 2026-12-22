@@ -1,20 +1,23 @@
 """Private Telegram admin menu and owner-only role changes."""
 
 from .core import allowed, require
-from .registration import ADMIN_MENU
-from .registration import BACK as REGISTRATION_REQUESTS
+from .personalities import copy_text
+from .registration import admin_menu_row, requests_row
 from .roster import SavePlayer, roster_action
-from .settings import MANAGE_PLAYERS
+from .settings import manage_players_button
 
-MANAGE_ADMINS = [("Manage admins", "admin:roles")]
 PAGE_SIZE = 8
-STALE = (
-    "This player’s details changed. Reopen Manage admins to review the current role."
-)
-ROLE_OPTIONS = {
-    "member": ("Grant admin access", "admin"),
-    "admin": ("Remove admin access", "member"),
-}
+
+
+def manage_admins_row():
+    return [(copy_text("admin.admins"), "admin:roles")]
+
+
+def role_options():
+    return {
+        "member": (copy_text("admin.grant"), "admin"),
+        "admin": (copy_text("admin.revoke"), "member"),
+    }
 
 
 async def role_list(tx, owner, role, after):
@@ -32,10 +35,10 @@ async def role_list(tx, owner, role, after):
     ]
     if len(players) > PAGE_SIZE:
         last = players[PAGE_SIZE - 1]["id"]
-        buttons.append([("More", f"admin:list:{role}:{last}")])
-    buttons.append(MANAGE_ADMINS)
-    title = ROLE_OPTIONS[role][0]
-    text = "Choose a player." if players else "No eligible players."
+        buttons.append([(copy_text("general.more"), f"admin:list:{role}:{last}")])
+    buttons.append(manage_admins_row())
+    title = role_options()[role][0]
+    text = copy_text("admin.choose") if players else copy_text("admin.empty")
     return f"{title}\n\n{text}", buttons
 
 
@@ -47,36 +50,35 @@ async def handle(tx, actor, msg, text):
     else:
         return None
 
-    require(
-        allowed(actor, "manage"), "The admin menu is only available to team admins."
-    )
+    require(allowed(actor, "manage"), copy_text("errors.admin"))
     owner = actor["tg"] == tx.cfg.owner_telegram_id
     if action == "menu":
         rows = [
-            REGISTRATION_REQUESTS, [MANAGE_PLAYERS],
-            [("Announcement group", "rem:group")],
-            [("Reminder settings", "rem:settings")],
-            [("Reminder history", "rem:history")],
+            requests_row(),
+            [manage_players_button()],
+            [(copy_text("admin.group"), "rem:group")],
+            [(copy_text("admin.reminders"), "rem:settings")],
+            [(copy_text("admin.history"), "rem:history")],
         ]
         if owner:
-            rows.append(MANAGE_ADMINS)
-        return "Alliance admin", rows
+            rows.append(manage_admins_row())
+        return copy_text("admin.title"), rows
 
-    require(owner, "Only the configured owner can manage admin access.")
+    require(owner, copy_text("errors.owner"))
     if action == "roles":
         rows = [
             [(label, f"admin:list:{role}:0")]
-            for role, (label, _) in ROLE_OPTIONS.items()
+            for role, (label, _) in role_options().items()
         ]
-        return "Manage admins", [*rows, ADMIN_MENU]
+        return copy_text("admin.admins"), [*rows, admin_menu_row()]
 
     require(
         (
             (action in ("list", "review") and len(args) == 2)
             or (action == "confirm" and len(args) == 3)
         )
-        and args[0] in ROLE_OPTIONS,
-        STALE,
+        and args[0] in role_options(),
+        copy_text("errors.admin_stale"),
     )
     role, player_id, *version = args
     player_id = int(player_id)
@@ -89,16 +91,30 @@ async def handle(tx, actor, msg, text):
         role,
         actor["tg"],
     )
-    require(player and (not version or version == [str(player["version"])]), STALE)
+    require(
+        player and (not version or version == [str(player["version"])]),
+        copy_text("errors.admin_stale"),
+    )
 
-    label, new_role = ROLE_OPTIONS[role]
+    label, new_role = role_options()[role]
     if action == "review":
         return (
-            f"{label} for {player['name']}?\nTelegram ID: {player['tg']}\n"
-            f"Role: {role} → {new_role}",
+            copy_text(
+                "admin.review",
+                label=label,
+                name=player["name"],
+                tg=player["tg"],
+                role=role,
+                new_role=new_role,
+            ),
             [
-                [("Confirm", f"admin:confirm:{role}:{player_id}:{player['version']}")],
-                MANAGE_ADMINS,
+                [
+                    (
+                        copy_text("general.confirm"),
+                        f"admin:confirm:{role}:{player_id}:{player['version']}",
+                    )
+                ],
+                manage_admins_row(),
             ],
         )
 
@@ -119,4 +135,6 @@ async def handle(tx, actor, msg, text):
             groups=[row["group_id"] for row in memberships],
         ),
     )
-    return f"{player['name']} is now a team {new_role}.", [MANAGE_ADMINS]
+    return copy_text("admin.changed", name=player["name"], new_role=new_role), [
+        manage_admins_row()
+    ]

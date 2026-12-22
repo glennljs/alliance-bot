@@ -346,3 +346,23 @@ async def test_bot_removed_from_linked_group(team, api, bot):
         assert (await tx.one("SELECT group_status FROM reminder_runs"))[
             "group_status"
         ] == "skipped"
+
+
+async def test_delivery_resolves_latest_private_personality(
+    team, api, bot, synthetic_voice
+):
+    await reminders.schedule_due(api.db)
+    async with api.db.transaction() as tx:
+        await tx.run(
+            "INSERT INTO player_preferences SELECT id, 'test' FROM players WHERE tg IN (11,22)"
+        )
+    calls = dict(await drain(api, bot))
+    assert calls[22].startswith("Test reminder") and "Tap Test view" in calls[22]
+    assert calls[33].startswith("Event reminder")
+    assert calls[-1000].startswith("Event reminder")
+    for call in bot.send_message.await_args_list:
+        if call.args[0] == 22:
+            button = call.kwargs["reply_markup"].inline_keyboard[0][0]
+            assert button.text == "Test view" and button.callback_data.startswith(
+                "notice:"
+            )

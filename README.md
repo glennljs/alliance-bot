@@ -206,11 +206,23 @@ The configured owner can open **/admin → Manage admins** to grant admin access
 
 Approved members can use **/settings** in private chat to change their display name, aliases, or gender. Review the values in the draft and tap **Save changes**. The bot replies with the saved profile. Team admins can use **/admin → Manage players** and search by name, alias, or Telegram ID to edit a profile. Admin edits are logged and the player is notified privately. Admins can also edit profiles in the Mini App under **Roster**.
 
+Members and admins can choose **/settings → Bot personality**. Guests can also use **/personality**. The check mark shows the current choice. Tapping a personality saves it immediately, independently of profile edits and pending confirmations. Group posts always use Default. Private reminders use the recipient’s choice at delivery.
+
 Eligible private messages use natural-language chat by default. Supply `OPENROUTER_API_KEY` before starting the worker. Without a key, chat reports that it is unavailable and /events still works. The default model is `openai/gpt-6-luna`. Requests can incur charges. OpenRouter receives recent conversation text and permitted team data including names, approved aliases, groups, calendar details, attendance and requested remarks. Use synthetic data throughout.
 
 The app keeps up to three recent exchanges and a pending preview per player, expiring after 15 minutes of inactivity. Review every proposed change and every recipient. Only the latest Confirm button applies a chat draft. A change to the visible snapshot can invalidate it. Processing a new free-text message disables the previous buttons before the model call. If a correction fails or prompts a clarification, repeat the correction or ask to review the draft again. Check the dates, status, times and recipients on the new preview before confirming.
 
 Admins can add or remove up to 32 players from one group per chat request. Check the names and count before tapping Confirm. The preview lists players already in the requested state separately. All changes apply together and preserve other group memberships.
+
+### Maintaining bot personalities
+
+Revision 013 adds `player_preferences`. Deploy with the normal database upgrade and refresh Telegram’s command list with `uv run python -m alliance.cli commands`. The chooser offers Default, 😈 Ragebait for playful sports banter, 🎀 SG XMM for casual Singlish texting, 🗿 Nonchalant for terse one-liners and 🤨 Gaslighter for sarcastic Singlish. Nonchalant replies “ok cool” after you confirm a single plain Yes in chat. Choose Default to switch back.
+
+1. Add a module in [alliance/personalities](alliance/personalities) defining a `Personality` from `.base`. Give it a stable `id` (1–24 lowercase ASCII letters, digits, underscores or hyphens), unique display `label` and style-only `instructions`. Supply an `examples` dictionary with a short in-character reply for each of `greeting`, `introduction`, `thanks`, `clarification` and `time`. See [SG XMM](alliance/personalities/sg_xmm.py). The shared prompt handles voice changes, factual accuracy and sensitive topics.
+2. Write `templates` for the common messages checked in [the personality tests](tests/test_personalities.py), including event previews and receipts. These messages bypass the model. Other overrides are optional. Copy the keys, named placeholders and slash commands from [default.py](alliance/personalities/default.py). The registry validates these at import. Omitted entries inherit Default. Telegram’s shared slash command descriptions always use Default.
+3. Import the object in [the registry](alliance/personalities/__init__.py) and include it in `registry(DEFAULT, ...)` in chooser order. Run the tests and redeploy.
+
+To rename a personality, change its label and keep the ID. To retire it, remove its registry entry and import. Players with a retired ID automatically receive Default. Reusing the ID restores those players’ selection.
 
 ## Event model and upgrades
 

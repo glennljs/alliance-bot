@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from .attendance import event_players
+from .personalities import copy_text
 from .player_profile import GENDERS
 
 
@@ -18,9 +19,12 @@ class Turnout:
         return sum(len(names) for names in self.attending_by_gender.values())
 
     def summary(self):
-        return (
-            f"{self.attending} attending ({self.limited} limited), "
-            f"{len(self.declined)} unavailable, {len(self.unanswered)} unanswered"
+        return copy_text(
+            "events.summary",
+            attending=self.attending,
+            limited=self.limited,
+            unavailable=len(self.declined),
+            unanswered=len(self.unanswered),
         )
 
 

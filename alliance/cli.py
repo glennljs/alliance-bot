@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy.engine import make_url
 
 from .core import Settings, Storage
+from .personalities import DEFAULT, render
 
 
 def path(cfg):
@@ -124,16 +125,20 @@ async def telegram(action):
         if action in ("setup", "commands"):
             await bot.set_my_commands(
                 commands=[
-                    BotCommand(command=name, description=description)
-                    for name, description in [
-                        ("start", "Open Alliance"),
-                        ("events", "Browse events and RSVP"),
-                        ("settings", "Edit your display name, aliases, or gender"),
-                        ("register", "Apply to join the team or check your application"),
-                        ("join", "Use a guest invite code to join an event"),
-                        ("admin", "Review registrations and manage player profiles"),
-                        ("cancel", "Exit the current setup or profile edit"),
-                    ]
+                    BotCommand(
+                        command=name,
+                        description=render(DEFAULT, f"general.command_{name}"),
+                    )
+                    for name in (
+                        "start",
+                        "events",
+                        "settings",
+                        "personality",
+                        "register",
+                        "join",
+                        "admin",
+                        "cancel",
+                    )
                 ]
             )
             print("Default Telegram commands updated.")

@@ -4,6 +4,7 @@ import json
 
 from .core import allowed, require
 from .history import freeze_due
+from .personalities import PERSONALITIES, copy_text, recipient, using
 from .player_profile import (
     GENDERS,
     MAX_ALIASES,
@@ -12,26 +13,46 @@ from .player_profile import (
     profile_values,
     record_edit,
 )
-from .registration import ADMIN_MENU, flow, profile, save_flow
+from .registration import admin_menu_row, flow, profile, save_flow
 
 PROMPT_HEADER = "Alliance profile prompt\n"
-MANAGE_PLAYERS = ("Manage players", "profile:search")
-STALE = "This profile changed or the button expired. Reopen /settings or /admin."
+
+
+def manage_players_button():
+    return (copy_text("admin.players"), "profile:search")
+
+
 ELIGIBLE = (
     "(role IN ('member','admin') OR (role='suspended' AND registration_required=0))"
 )
-PROMPTS = {
-    "search": "Reply with a name, alias, or numeric Telegram ID.",
-    "name": "Reply with the new display name.",
-    "alias": "Reply with an alias to add.",
-}
+
+
+PROMPTS = {"search": "profile.search", "name": "profile.name", "alias": "profile.alias"}
+
+
+def choices(selected, prefix):
+    return [
+        [(("✓ " if style.id == selected.id else "") + style.label, prefix + style.id)]
+        for style in PERSONALITIES.values()
+    ]
+
+
+async def select_personality(tx, actor, identifier):
+    require(identifier in PERSONALITIES, copy_text("errors.personality"))
+    await tx.run(
+        """INSERT INTO player_preferences(player,personality) VALUES(?,?)
+           ON CONFLICT(player) DO UPDATE SET personality=excluded.personality""",
+        actor["id"],
+        identifier,
+    )
+    return PERSONALITIES[identifier]
 
 
 async def show(tx, actor, step, data, *, heading=None):
     token = await save_flow(tx, actor, f"profile:{step}", data)
     if step in PROMPTS:
         return (
-            PROMPT_HEADER + PROMPTS[step] + "\nUse /cancel to exit.",
+            PROMPT_HEADER + copy_text(PROMPTS[step]) + copy_text("general.cancel_hint"),
             [],
             {"prompt": token},
         )
@@ -42,38 +63,64 @@ async def show(tx, actor, step, data, *, heading=None):
 
     if step == "results":
         rows = [[button(label, "open", i)] for i, label in enumerate(data["labels"])]
-        return heading, [*rows, [MANAGE_PLAYERS], ADMIN_MENU], {"guided": token}
+        return (
+            heading,
+            [*rows, [manage_players_button()], admin_menu_row()],
+            {"guided": token},
+        )
 
     draft = data["draft"]
-    back = [button("Back", "edit")]
+    back = [button(copy_text("general.back"), "edit")]
+    if step == "personality":
+        rows = choices(await recipient(tx, actor["tg"]), f"profile:choose:{token}:")
+        return copy_text("profile.choose_personality"), [*rows, back], {"guided": token}
     if step == "gender":
         return (
-            "Select a gender.",
-            [[button(g, "select", g) for g in GENDERS], back],
+            copy_text("profile.gender"),
+            [
+                [
+                    button(copy_text("profile." + g.lower()), "select", g)
+                    for g in GENDERS
+                ],
+                back,
+            ],
             {"guided": token},
         )
     if step == "remove":
         rows = [[button(alias, "drop", i)] for i, alias in enumerate(draft["aliases"])]
-        return "Choose the alias to remove.", [*rows, back], {"guided": token}
+        return copy_text("profile.remove"), [*rows, back], {"guided": token}
 
     summary = profile(draft["name"], draft["aliases"], draft["gender"])
     if data["admin"]:
-        summary += f"\nTelegram ID: {data['tg']}"
+        summary += copy_text("profile.telegram", tg=data["tg"])
 
-    rows = [[button("Edit name", "name"), button("Change gender", "gender")]]
+    rows = [
+        [
+            button(copy_text("profile.edit_name"), "name"),
+            button(copy_text("profile.change_gender"), "gender"),
+        ]
+    ]
     aliases = []
     if len(draft["aliases"]) < MAX_ALIASES:
-        aliases.append(button("Add alias", "alias"))
+        aliases.append(button(copy_text("profile.add_alias"), "alias"))
     if draft["aliases"]:
-        aliases.append(button("Remove alias", "remove"))
+        aliases.append(button(copy_text("profile.remove_alias"), "remove"))
     if aliases:
         rows.append(aliases)
+    if not data["admin"]:
+        rows.append([button(copy_text("profile.personality"), "personality")])
     if draft != data["before"]:
-        title = "Profile draft · Unsaved changes"
-        rows.append([button("Save changes", "confirm")])
+        title = copy_text("profile.unsaved")
+        rows.append([button(copy_text("profile.save"), "confirm")])
     else:
-        title = "Saved player profile" if data["admin"] else "Your saved profile"
-    rows.append([button("Cancel", "cancel")])
+        title = (
+            copy_text("profile.saved_player")
+            if data["admin"]
+            else copy_text("profile.saved")
+        )
+    rows.append([button(copy_text("general.cancel"), "cancel")])
+    if heading:
+        title = heading + "\n\n" + title
     return title + "\n\n" + summary, rows, {"guided": token}
 
 
@@ -115,9 +162,11 @@ async def find_players(tx, actor, text):
             )
         )
     ]
-    heading = "Select a player." if matches else "No matching players."
+    heading = (
+        copy_text("profile.select") if matches else copy_text("profile.no_matches")
+    )
     if len(matches) > 8:
-        heading += " Refine the search or use a Telegram ID for more specific results."
+        heading += copy_text("profile.refine")
     matches = matches[:8]
     return await show(
         tx,
@@ -138,7 +187,7 @@ async def confirm(tx, actor, data):
     )
     require(
         player and player["version"] == data["version"],
-        "Save failed because the profile changed. Reopen /settings or /admin.",
+        copy_text("errors.profile_changed"),
         409,
     )
     require(data["admin"] or player["id"] == actor["id"])
@@ -155,14 +204,25 @@ async def confirm(tx, actor, data):
     await tx.run("DELETE FROM guided_flows WHERE player=?", actor["id"])
     summary = profile(values["name"], json.loads(values["aliases"]), values["gender"])
     if data["admin"]:
-        return f"Player profile saved.\n\n{summary}\nTelegram ID: {player['tg']}", [
-            [MANAGE_PLAYERS],
-            ADMIN_MENU,
+        return copy_text("admin.profile_saved", summary=summary, tg=player["tg"]), [
+            [manage_players_button()],
+            admin_menu_row(),
         ]
-    return f"Your profile was saved.\n\n{summary}", []
+    return copy_text("profile.updated", summary=summary), []
 
 
 async def handle(tx, actor, msg, text):
+    if (not msg["callback"] and text == "/personality") or (
+        msg["callback"] and text.startswith("personality:")
+    ):
+        require(allowed(actor, "reply"), copy_text("errors.personality_access"))
+        if not msg["callback"]:
+            return copy_text("profile.choose_personality"), choices(
+                await recipient(tx, actor["tg"]), "personality:"
+            )
+        style = await select_personality(tx, actor, text.split(":", 1)[1])
+        with using(style):
+            return copy_text("profile.personality_saved", label=style.label), []
     callback = msg["callback"] and text.startswith("profile:")
     reply = msg.get("profile_reply") and not text.startswith("/")
     command = not msg["callback"] and text in ("/settings", "/cancel")
@@ -171,23 +231,23 @@ async def handle(tx, actor, msg, text):
     if command and text == "/settings":
         require(
             allowed(actor, "team"),
-            "Profile settings are available to approved team members.",
+            copy_text("errors.members_only"),
         )
         return await start(tx, actor, actor, admin=False)
-    if callback and text == MANAGE_PLAYERS[1]:
-        require(allowed(actor, "manage"), "Only team admins can manage players.")
+    if callback and text == "profile:search":
+        require(allowed(actor, "manage"), copy_text("errors.manage_players"))
         return await show(tx, actor, "search", dict(admin=True))
 
     current = await flow(tx, actor)
     if not current or not current["step"].startswith("profile:"):
         if command:
             return None
-        require(False, STALE, 409)
+        require(False, copy_text("errors.profile_stale"), 409)
     step = current["step"].removeprefix("profile:")
     data = current["data"]
     discard = (
-        "Profile draft discarded.",
-        [[MANAGE_PLAYERS], ADMIN_MENU] if data["admin"] else [],
+        copy_text("profile.discarded"),
+        [[manage_players_button()], admin_menu_row()] if data["admin"] else [],
     )
     if command:
         await tx.run("DELETE FROM guided_flows WHERE player=?", actor["id"])
@@ -195,12 +255,12 @@ async def handle(tx, actor, msg, text):
     capability = "manage" if data["admin"] else "team"
     require(
         allowed(actor, capability),
-        "You no longer have permission to edit this profile.",
+        copy_text("errors.profile_access"),
     )
     if reply:
         require(
             current["prompt_message"] == msg["guided_reply"] and step in PROMPTS,
-            STALE,
+            copy_text("errors.profile_stale"),
             409,
         )
         if step == "search":
@@ -216,31 +276,57 @@ async def handle(tx, actor, msg, text):
             require(
                 name_key(value)
                 not in {name_key(a) for a in [draft["name"], *draft["aliases"]]},
-                "That name is already on the profile. Try another alias.",
+                copy_text("errors.duplicate_alias"),
             )
             draft["aliases"].append(value)
         return await show(tx, actor, "edit", data)
 
     _, action, token, *args = text.split(":")
-    require(token == current["token"], STALE, 409)
+    require(token == current["token"], copy_text("errors.profile_stale"), 409)
+    if action in ("personality", "choose"):
+        require(
+            not data["admin"] and data["player"] == actor["id"],
+            copy_text("errors.profile_stale"),
+        )
+        if action == "personality":
+            require(step == "edit" and not args, copy_text("errors.profile_stale"))
+            return await show(tx, actor, "personality", data)
+        require(
+            step == "personality" and len(args) == 1, copy_text("errors.profile_stale")
+        )
+        style = await select_personality(tx, actor, args[0])
+        with using(style):
+            return await show(
+                tx,
+                actor,
+                "edit",
+                data,
+                heading=copy_text("profile.personality_saved", label=style.label),
+            )
     if step == "results":
-        require(action == "open" and len(args) == 1 and args[0].isdecimal(), STALE, 409)
+        require(
+            action == "open" and len(args) == 1 and args[0].isdecimal(),
+            copy_text("errors.profile_stale"),
+            409,
+        )
         index = int(args[0])
-        require(index < len(data["players"]), STALE, 409)
+        require(index < len(data["players"]), copy_text("errors.profile_stale"), 409)
         player = await tx.one(
             f"SELECT * FROM players WHERE id=? AND {ELIGIBLE}", data["players"][index]
         )
-        require(player, STALE, 409)
+        require(player, copy_text("errors.profile_stale"), 409)
         return await start(tx, actor, player, admin=True)
     if action == "confirm":
-        require(step in ("edit", "review") and not args, STALE, 409)
         require(
-            data["draft"] != data["before"], "There are no profile changes to save."
+            step in ("edit", "review") and not args,
+            copy_text("errors.profile_stale"),
+            409,
         )
+        require(data["draft"] != data["before"], copy_text("errors.no_changes"))
         return await confirm(tx, actor, data)
     if action == "review":
         # Preview buttons already sent in chat reopen the draft with the new Save button.
-        require(step == "edit" and not args, STALE, 409)
+        require(step == "edit" and not args, copy_text("errors.profile_stale"), 409)
         return await show(tx, actor, "edit", data)
     if action == "cancel":
         await tx.run("DELETE FROM guided_flows WHERE player=?", actor["id"])
@@ -249,14 +335,18 @@ async def handle(tx, actor, msg, text):
     if action == "select":
         require(
             step == "gender" and len(args) == 1 and args[0] in GENDERS,
-            "Choose Male or Female.",
+            copy_text("errors.gender"),
             422,
         )
         draft["gender"] = args[0]
     elif action == "drop":
-        require(step == "remove" and len(args) == 1 and args[0].isdecimal(), STALE, 409)
+        require(
+            step == "remove" and len(args) == 1 and args[0].isdecimal(),
+            copy_text("errors.profile_stale"),
+            409,
+        )
         index = int(args[0])
-        require(index < len(draft["aliases"]), STALE, 409)
+        require(index < len(draft["aliases"]), copy_text("errors.profile_stale"), 409)
         draft["aliases"].pop(index)
     else:
         require(
@@ -265,12 +355,13 @@ async def handle(tx, actor, msg, text):
                 action == "edit"
                 or (step == "edit" and action in ("name", "gender", "alias", "remove"))
             ),
-            STALE,
+            copy_text("errors.profile_stale"),
             409,
         )
         if action == "alias":
             require(
-                len(draft["aliases"]) < MAX_ALIASES, f"Use up to {MAX_ALIASES} aliases."
+                len(draft["aliases"]) < MAX_ALIASES,
+                copy_text("errors.alias_limit", limit=MAX_ALIASES),
             )
         return await show(tx, actor, action, data)
     return await show(tx, actor, "edit", data)

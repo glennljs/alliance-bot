@@ -6,7 +6,6 @@ import secrets
 from .attendance import apply, parse, snapshot
 from .core import allowed, digest, now, require
 from .drafts import (
-    DISCARDED,
     RSVP_LABELS,
     event_name,
     membership_scope,
@@ -14,10 +13,10 @@ from .drafts import (
     when,
 )
 from .history import local_time
+from .personalities import copy_text, current_personality
 from .reminders import queue_notice
 
 TTL = 900
-STALE_DRAFT = "This draft has expired or been replaced. Send your request again and I’ll prepare a fresh one."
 
 
 def fingerprint(data):
@@ -110,14 +109,23 @@ async def remember(tx, p, context, question, response, *, menu=False):
     )
     buttons = []
     if token:
-        buttons = [[("Confirm", f"confirm:{token}"), ("Discard", f"discard:{token}")]]
+        buttons = [
+            [
+                (copy_text("general.confirm"), f"confirm:{token}"),
+                (copy_text("drafts.discard"), f"discard:{token}"),
+            ]
+        ]
         cmd = pending["actions"][0]
         if cmd["kind"] == "remind":
             label = (
-                "group message" if cmd["channel"] == "private" else "private messages"
+                copy_text("drafts.group")
+                if cmd["channel"] == "private"
+                else copy_text("drafts.private")
             )
-            buttons.append([(f"Change to {label}", f"rem:switch:{token}")])
-            buttons.append([("Back to events", f"rem:back:{token}")])
+            buttons.append(
+                [(copy_text("drafts.switch", label=label), f"rem:switch:{token}")]
+            )
+            buttons.append([(copy_text("events.back"), f"rem:back:{token}")])
     return (
         text,
         buttons,
@@ -132,8 +140,8 @@ async def remember(tx, p, context, question, response, *, menu=False):
 
 def rsvp_receipt(event, answer):
     if not answer:
-        return f"I’ve cleared your RSVP for {event_name(event)}."
-    return f"Your RSVP for {event_name(event)} is set to {RSVP_LABELS[answer]}."
+        return copy_text("rsvp.cleared", event=event_name(event))
+    return copy_text("rsvp.saved", event=event_name(event), answer=RSVP_LABELS[answer])
 
 
 def confirmation(data, events, actions):
@@ -142,7 +150,7 @@ def confirmation(data, events, actions):
     count = len(actions)
     if kind == "reply":
         if count > 1:
-            return f"I’ve saved your RSVPs for {count} events."
+            return copy_text("rsvp.batch", count=count)
         event = events[cmd["event"]]
         previous = next(
             (
@@ -155,55 +163,89 @@ def confirmation(data, events, actions):
         changes = rsvp_changes(previous, cmd)
         if not changes:
             current = RSVP_LABELS[cmd["answer"]] if cmd["answer"] else "clear"
-            return f"Your RSVP for {event_name(event)} is already {current}."
+            return copy_text("rsvp.unchanged", event=event_name(event), current=current)
+        # Only a simple Yes after an explicit Confirm tap can skip the full receipt.
+        ack = current_personality().brief_rsvp_ack
+        if (
+            ack
+            and cmd["answer"] == "yes"
+            and not any(
+                cmd.get(field) or previous.get(field)
+                for field in ("arrival", "departure", "remark")
+            )
+        ):
+            return ack
         receipt = rsvp_receipt(event, cmd["answer"])
         details = [line for line in changes if not line.startswith("RSVP · ")]
         return "\n".join([receipt, *details]) if cmd["answer"] else receipt
     if kind in ("event", "cancel", "restore"):
-        verb = {"cancel": "Cancelled", "restore": "Restored"}.get(kind)
+        verb = {
+            "cancel": copy_text("events.cancel"),
+            "restore": copy_text("events.restore"),
+        }.get(kind)
         if kind == "event":
-            verb = "Updated" if cmd["id"] else "Added"
+            verb = copy_text("events.update") if cmd["id"] else copy_text("events.add")
         if count > 1:
-            return f"{verb} {count} events."
+            return copy_text("events.batch", verb=verb, count=count)
         event = cmd if kind == "event" else events[cmd["event"]]
-        return f"{verb} {event_name(event)}."
+        return copy_text("events.receipt", verb=verb, event=event_name(event))
     if kind == "group":
-        return f"I’ve created the {cmd['name']} group."
+        return copy_text("admin.group_created", name=cmd["name"])
     if kind == "player":
         player = next(p for p in data["players"] if p["id"] == cmd["id"])
         if player["role"] != cmd["role"]:
-            return f"{player['name']} is now a team member."
+            return copy_text("admin.member", name=player["name"])
         before, after = set(player["groups"]), set(cmd["groups"])
         added = after - before
         group_id = next(iter(added or (before - after)))
         group = next(g["name"] for g in data["groups"] if g["id"] == group_id)
         if count > 1:
             return (
-                f"Added {count} players to {group}."
+                copy_text("admin.added_many", count=count, group=group)
                 if added
-                else f"Removed {count} players from {group}."
+                else copy_text("admin.removed_many", count=count, group=group)
             )
         if added:
-            return f"{player['name']} is now in {group}."
-        return f"Removed {player['name']} from {group}."
+            return copy_text("admin.added", name=player["name"], group=group)
+        return copy_text("admin.removed", name=player["name"], group=group)
     if kind == "revoke":
         invite = next(i for i in data["invites"] if i["id"] == cmd["id"])
         name = next(p["name"] for p in data["players"] if p["id"] == invite["player"])
-        return f"I’ve revoked {name}’s invitation to {event_name(events[invite['event']])}."
+        return copy_text(
+            "admin.revoked", name=name, event=event_name(events[invite["event"]])
+        )
     if kind in ("remind", "notify"):
-        description = "RSVP reminder" if kind == "remind" else "event update"
+        description = (
+            copy_text("reminders.reminder")
+            if kind == "remind"
+            else copy_text("reminders.event_update")
+        )
         if cmd["channel"] == "group":
-            timing = f" for {when(cmd['send_at'])}" if cmd["send_at"] else ""
-            return f"The {description} is queued{timing} for the announcement group."
-        recipients = len(cmd["targets"])
-        people = "person" if recipients == 1 else "people"
-        if cmd["send_at"]:
-            return (
-                f"I’ve scheduled the {description} for {when(cmd['send_at'])}. "
-                f"It’s queued for {recipients} {people}."
+            timing = (
+                copy_text("reminders.when", time=when(cmd["send_at"]))
+                if cmd["send_at"]
+                else ""
             )
-        return f"The {description} is queued for {recipients} {people}."
-    return "I’ve saved your changes."
+            return copy_text(
+                "reminders.queued_group", description=description, timing=timing
+            )
+        recipients = len(cmd["targets"])
+        people = copy_text("general.person" if recipients == 1 else "general.people")
+        if cmd["send_at"]:
+            return copy_text(
+                "reminders.scheduled",
+                description=description,
+                time=when(cmd["send_at"]),
+                recipients=recipients,
+                people=people,
+            )
+        return copy_text(
+            "reminders.queued_private",
+            description=description,
+            recipients=recipients,
+            people=people,
+        )
+    return copy_text("drafts.saved")
 
 
 async def commit(tx, p, data, actions):
@@ -217,17 +259,17 @@ async def commit(tx, p, data, actions):
         if eid:
             require(
                 eid in events and events[eid]["start"] > local_time(tx),
-                "That event has already started. Which upcoming event should I use?",
+                copy_text("errors.started"),
             )
         if kind == "event":
-            require(cmd["start"] > local_time(tx), "Choose a future time.")
+            require(cmd["start"] > local_time(tx), copy_text("errors.future"))
         if kind == "restore":
             change = await tx.run(
                 "UPDATE events SET cancelled=0, version=version+1 WHERE id=? AND version=? AND cancelled=1",
                 eid,
                 cmd["version"],
             )
-            require(change.rowcount, STALE_DRAFT)
+            require(change.rowcount, copy_text("errors.draft"))
             await tx.audit(p, kind, eid)
         elif kind in ("remind", "notify"):
             await queue_notice(tx, p, data, cmd, events[eid])
@@ -235,8 +277,8 @@ async def commit(tx, p, data, actions):
             value = await apply(tx, p, parse(cmd))
             if kind == "invite":
                 invitation = (
-                    f"I’ve created a guest invitation for {event_name(events[eid])}. "
-                    f"Send this command privately to your guest:\n/join {value['code']}"
+                    copy_text("admin.invite", event=event_name(events[eid]))
+                    + f"/join {value['code']}"
                 )
     return invitation or confirmation(data, events, actions)
 
@@ -247,12 +289,12 @@ async def decide(tx, p, text):
     ctx = await state(tx, p, data)
     require(
         ctx.get("pending") and ctx.get("token") == token,
-        STALE_DRAFT,
+        copy_text("errors.draft"),
     )
     if action == "confirm":
         result = await commit(tx, p, data, ctx["pending"]["actions"])
     else:
         require(action == "discard")
-        result = DISCARDED
+        result = copy_text("drafts.discarded")
     await tx.run("DELETE FROM recent WHERE player=?", p["id"])
     return result, []

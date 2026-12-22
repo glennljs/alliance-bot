@@ -491,3 +491,186 @@ async def test_profile_edits_in_chat_and_roster(api, telegram):
         )
     assert [row["actor"] for row in audits] == [own["id"], 1, 1]
     assert all(row["subject"] == own["id"] for row in audits)
+
+
+async def test_personality_profile_draft_and_persistence(
+    api, telegram, synthetic_voice, monkeypatch
+):
+    from alliance.personalities import PERSONALITIES
+
+    send, _ = telegram
+    owner = await login(api, 11)
+    before = (await state(api, owner)).json()
+    menu = await send(11, "/settings")
+    name = await tap(send, 11, menu, "Edit name")
+    draft = await send(11, "Alex Kim", reply=name[0])
+    menu = await tap(send, 11, draft, "Bot personality")
+    assert button(menu, "✓ Default").endswith(":default")
+    draft = await tap(send, 11, menu, "Test")
+    assert "Selected Test" in draft[0]["text"] and "Alex Kim" in draft[0]["text"]
+    assert (await state(api, owner)).json() == before
+    await api.db.engine.dispose()
+    assert button(await send(11, "/personality"), "✓ Test") == "personality:test"
+    name = await tap(send, 11, draft, "Edit name")
+    assert "Test name prompt" in name[0]["text"]
+    draft = await send(11, "Alex Kim", reply=name[0])
+    assert "Alex Kim" in (await tap(send, 11, draft, "Save changes"))[0]["text"]
+    assert (await send(11, "/admin"))[0]["text"] == "Test admin"
+    monkeypatch.delitem(PERSONALITIES, "test")
+    assert (await send(11, "/admin"))[0]["text"] == "Alliance admin"
+    assert (
+        "unavailable" in (await send(11, "personality:test", callback=True))[0]["text"]
+    )
+
+
+async def test_personality_guest_registration_and_admin_notification(
+    api, telegram, synthetic_voice
+):
+    send, sent = telegram
+    assert "guest invitation" in (await send(22, "/personality"))[0]["text"]
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE players SET role='guest' WHERE tg=22")
+    await tap(send, 22, await send(22, "/personality"), "Test")
+    assert (await send(22, "/events"))[0]["text"] == "Test category"
+    prompt = await tap(send, 22, await send(22, "/register"), "Register")
+    assert "Test registration prompt" in prompt[0]["text"]
+    gender = await send(22, "Ash Tan", reply=prompt[0])
+    preview = await tap(send, 22, gender, "Female")
+    await tap(send, 22, preview, "Submit for approval")
+    admin = await send(11, "/admin")
+    assert admin[0]["text"] == "Alliance admin"
+    queue = await tap(send, 11, admin, "Registration requests")
+    applicant = await tap(send, 11, queue, "Ash Tan")
+    await tap(send, 11, applicant, "Approve")
+    assert sent[0][0]["text"] == "Test approval. Open /events."
+    search = await tap(send, 11, admin, "Manage players")
+    results = await send(11, "Ash", reply=search[0])
+    edit = await tap(send, 11, results, "Ash Tan · 22")
+    assert all(
+        b.text != "Bot personality" for row in edit[1].inline_keyboard for b in row
+    )
+    forged = button(edit, "Edit name").replace(":name:", ":personality:")
+    assert "expired" in (await send(11, forged, callback=True))[0]["text"]
+    gender = await tap(send, 11, edit, "Change gender")
+    draft = await tap(send, 11, gender, "Male")
+    await tap(send, 11, draft, "Save changes")
+    assert sent[0][0]["text"].startswith("Test edit.")
+
+
+async def test_personality_preserves_pending_chat_and_guided_rsvp(
+    api, telegram, synthetic_voice, monkeypatch
+):
+    send, _ = telegram
+    event = await create(api, await login(api, 11))
+    prompts = []
+
+    async def model(cfg, messages, options):
+        prompts.append(messages)
+        return dict(
+            tool_calls=[
+                dict(
+                    function=dict(
+                        name="draft_rsvps",
+                        arguments=json.dumps(
+                            {"items": [{"entry": 1, "answer": "yes"}]}
+                        ),
+                    )
+                )
+            ]
+        )
+
+    monkeypatch.setattr(hybrid, "complete", model)
+    preview = await send(11, "Yes to training")
+    async with api.db.transaction() as tx:
+        before = await tx.one("SELECT * FROM recent")
+    await tap(send, 11, await send(11, "/personality"), "Test")
+    async with api.db.transaction() as tx:
+        assert await tx.one("SELECT * FROM recent") == before
+    receipt = await tap(send, 11, preview, "Confirm")
+    assert "Test receipt Yes" in receipt[0]["text"]
+    preview = await send(11, "Yes again")
+    assert synthetic_voice.instructions in prompts[-1][0]["content"]
+    assert synthetic_voice.instructions not in prompts[0][0]["content"]
+    assert "Tap Accept" in preview[0]["text"]
+    assert button(preview, "Accept").startswith("confirm:")
+    detail = await send(11, f"show:{event}", callback=True)
+    prompt = await tap(send, 11, detail, "Test limited")
+    assert "Test remark prompt" in prompt[0]["text"]
+    saved = await send(11, "Bring {kit}", reply=prompt[0])
+    assert "Test receipt Limited (0.5)" in saved[0]["text"]
+    assert "Bring {kit}" in saved[0]["text"]
+
+
+@pytest.mark.parametrize(
+    "identifier,label,category,receipt",
+    [
+        ("ragebait", "😈 Ragebait", "warm-up", "history books"),
+        ("sg_xmm", "🎀 SG XMM", "looking for ah", "okieee"),
+        ("nonchalant", "🗿 Nonchalant", "which kind", "Yes · Training"),
+        (
+            "gaslighter",
+            "🤨 Gaslighter",
+            "which category",
+            "u then update attendance la",
+        ),
+    ],
+)
+async def test_builtin_personalities(
+    api, telegram, monkeypatch, identifier, label, category, receipt
+):
+    from alliance.personalities import resolve
+
+    send, _ = telegram
+    event = await create(api, await login(api, 11))
+    chooser = await send(11, "/personality")
+    assert button(chooser, label) == f"personality:{identifier}"
+    assert label in (await tap(send, 11, chooser, label))[0]["text"]
+    assert category in (await send(11, "/events"))[0]["text"]
+    detail = await send(11, f"show:{event}", callback=True)
+    saved = await tap(send, 11, detail, "Yes")
+    assert all(part in saved[0]["text"] for part in (receipt, "Training", "Yes"))
+
+    model = AsyncMock(return_value={"content": "hello"})
+    monkeypatch.setattr(hybrid, "complete", model)
+    await send(11, "hi")
+    assert resolve(identifier).instructions in model.await_args.args[1][0]["content"]
+    chooser = await send(11, "/personality")
+    assert button(chooser, "✓ " + label) == f"personality:{identifier}"
+    await tap(send, 11, chooser, "Default")
+    assert (await send(11, "/events"))[0]["text"] == "Choose an event category."
+
+
+@pytest.mark.parametrize("label", ["🗿 Nonchalant", "🤨 Gaslighter"])
+async def test_dry_voices_confirm_rsvp(api, telegram, monkeypatch, label):
+    send, _ = telegram
+    event = await create(api, await login(api, 11))
+    await tap(send, 11, await send(11, "/personality"), label)
+    model = AsyncMock(
+        return_value=dict(
+            tool_calls=[
+                dict(
+                    function=dict(
+                        name="draft_rsvps",
+                        arguments=json.dumps(
+                            {"items": [{"entry": 1, "answer": "yes"}]}
+                        ),
+                    )
+                )
+            ]
+        )
+    )
+    monkeypatch.setattr(hybrid, "complete", model)
+    draft = await send(11, "Yes to training")
+    assert "Confirm" in draft[0]["text"] and "Yes" in draft[0]["text"]
+    async with api.db.transaction() as tx:
+        assert not await tx.one("SELECT answer FROM rsvps WHERE event=?", event)
+    result = (await tap(send, 11, draft, "Confirm"))[0]["text"]
+    if label == "🗿 Nonchalant":
+        assert result == "ok cool"
+    else:
+        assert "u then update attendance la" in result and "Yes" in result
+    async with api.db.transaction() as tx:
+        assert await tx.one("SELECT answer FROM rsvps WHERE event=?", event) == {
+            "answer": "yes"
+        }
+    assert "expired" in (await tap(send, 11, draft, "Confirm"))[0]["text"]

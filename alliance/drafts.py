@@ -8,6 +8,7 @@ from pydantic import Field
 from .attendance import Event, EventDescription, Reply
 from .core import allowed, require
 from .overview import attendance_rows
+from .personalities import copy_text
 from .player_profile import name_key
 from .roster import Command, Group, Invite, Label, Revoke, SavePlayer
 
@@ -91,7 +92,7 @@ def calendar(data):
 
 
 def entry(events, index):
-    require(index and 1 <= index <= len(events), "Which event do you mean?")
+    require(index and 1 <= index <= len(events), copy_text("errors.which_event"))
     return events[index - 1]
 
 
@@ -112,12 +113,10 @@ def when(value, *, include_year=False):
 
 
 def event_name(event):
-    return f"{event['title']} on {when(event['start'])}"
+    return copy_text("events.name", title=event["title"], time=when(event["start"]))
 
 
 RSVP_LABELS = {"yes": "Yes", "no": "No", "limited": "Limited (0.5)", "": "Unanswered"}
-CONFIRM_HINT = "Tap Confirm to go ahead."
-DISCARDED = "I’ve discarded that draft. You can start a new one whenever you’re ready."
 
 
 def unique(rows, name, *, kind="full"):
@@ -130,15 +129,15 @@ def unique(rows, name, *, kind="full"):
     ]
     require(
         len(matches) == 1,
-        "Which group do you mean? Please send its name as it appears in Alliance."
+        copy_text("errors.which_group")
         if kind == "group"
-        else "Who do you mean? Please send the full name as it appears on the roster.",
+        else copy_text("errors.which_person"),
     )
     return matches[0]
 
 
 def vote(data, e, item, prior):
-    require(not e["cancelled"], "That event is cancelled.")
+    require(not e["cancelled"], copy_text("errors.event_cancelled"))
     old = next(
         (
             r
@@ -151,26 +150,26 @@ def vote(data, e, item, prior):
     departure = item.departure is not None
     require(
         item.answer is not None or item.remark is not None or arrival or departure,
-        "What would you like to change about your RSVP?",
+        copy_text("errors.rsvp_change"),
     )
     require(
         (arrival, departure)
         == (item.timing in ("arrival", "range"), item.timing in ("departure", "range")),
-        "Please confirm which times to change. For a range give both arrival and departure.",
+        copy_text("errors.timing"),
     )
     if item.timing == "range":
         require(
             bool(item.arrival or item.minutes_late is not None) == bool(item.departure),
-            "Please specify both ends of the time range.",
+            copy_text("errors.range"),
         )
     if item.answer == "clear":
         require(
             not arrival and not departure and item.remark is None,
-            "Clear the RSVP or edit it separately.",
+            copy_text("errors.clear"),
         )
     base = prior or old
     answer = item.answer if item.answer is not None else base.get("answer")
-    require(answer, "Please choose Yes, No or 0.5.")
+    require(answer, copy_text("errors.answer"))
     if answer == "clear":
         answer = ""
     fields = {
@@ -181,18 +180,18 @@ def vote(data, e, item, prior):
         require(
             fields["remark"].strip()
             and (item.remark is not None or base.get("answer") == "limited"),
-            "Limited (0.5) needs a remark. Send your RSVP again with the remark you’d like to share.",
+            copy_text("errors.limited"),
         )
     if item.minutes_late is not None:
-        require(item.arrival is None, "Specify an arrival or a delay.")
+        require(item.arrival is None, copy_text("errors.delay"))
         start = datetime.fromisoformat(e["start"])
         arrival = start + timedelta(minutes=item.minutes_late)
-        require(arrival.date() == start.date(), "Please clarify the arrival date.")
+        require(arrival.date() == start.date(), copy_text("errors.arrival_date"))
         fields["arrival"] = arrival.strftime("%H:%M")
     if answer in ("", "no"):
         require(
             not item.arrival and not item.departure and item.minutes_late is None,
-            "Times require attendance.",
+            copy_text("errors.attendance"),
         )
         fields.update(arrival="", departure="")
     if not answer:
@@ -208,19 +207,19 @@ def vote(data, e, item, prior):
     if not e["end"] or e["start"][:10] == e["end"][:10]:
         require(
             not cmd.departure or cmd.departure > e["start"][11:],
-            "Departure must be after the start.",
+            copy_text("errors.departure"),
         )
         require(
             not e["end"] or not cmd.arrival or cmd.arrival < e["end"][11:],
-            "Arrival must be before the end.",
+            copy_text("errors.arrival"),
         )
     change = cmd.model_dump()
     changes = rsvp_changes(old, change)
     if not changes:
         changes = [
-            f"Your RSVP is already set to {RSVP_LABELS[answer]}."
+            copy_text("rsvp.already", answer=RSVP_LABELS[answer])
             if answer
-            else "Your RSVP is already clear."
+            else copy_text("rsvp.already_clear")
         ]
     return change, label(e) + "\n" + "\n".join(changes)
 
@@ -229,7 +228,11 @@ def rsvp_changes(before, after):
     changes = differences(
         before,
         dict(after, remark=after["remark"].strip()),
-        {"arrival": "Arrival", "departure": "Departure", "remark": "Remark"},
+        {
+            "arrival": copy_text("drafts.arrival"),
+            "departure": copy_text("drafts.departure"),
+            "remark": copy_text("drafts.remark"),
+        },
         {"arrival": clock_time, "departure": clock_time},
     )
     previous = before.get("answer") or ""
@@ -247,18 +250,26 @@ def differences(before, after, labels, formatters=None):
             formatter = formatters.get(key) if formatters else None
             old = formatter(old) if formatter and old else old
             new = formatter(new) if formatter and new else new
-            lines.append(f"{label} · {old or 'unset'} → {new or 'unset'}")
+            lines.append(
+                copy_text(
+                    "drafts.difference",
+                    label=label,
+                    before=old or copy_text("drafts.unset"),
+                    after=new or copy_text("drafts.unset"),
+                )
+            )
     return lines
 
 
-EVENT_FIELDS = {
-    "title": "Title",
-    "event_type": "Type",
-    "start": "Start",
-    "end": "End",
-    "location": "Venue",
-    "description": "Description",
-}
+def event_fields():
+    return {
+        "title": copy_text("drafts.title"),
+        "event_type": copy_text("drafts.type"),
+        "start": copy_text("drafts.start"),
+        "end": copy_text("drafts.end"),
+        "location": copy_text("drafts.venue"),
+        "description": copy_text("drafts.description"),
+    }
 
 
 def edit(events, item, local):
@@ -268,18 +279,18 @@ def edit(events, item, local):
         original = None
     else:
         original = entry(events, item.entry)
-        require(original["start"] > local, "Only upcoming events can be changed here.")
+        require(original["start"] > local, copy_text("errors.upcoming"))
         if isinstance(item, Status):
             require(
                 bool(original["cancelled"]) == (item.action == "restore"),
-                "Check the current cancellation status.",
+                copy_text("errors.status"),
             )
             return dict(
                 kind=item.action, event=original["id"], version=original["version"]
-            ), f"I can {item.action} {label(original)}."
-        require(not original["cancelled"], "That event is cancelled.")
+            ), copy_text("drafts.status", action=item.action, event=label(original))
+        require(not original["cancelled"], copy_text("errors.event_cancelled"))
         base = {
-            k: original[k] for k in ("id", "version", *EVENT_FIELDS) if k in original
+            k: original[k] for k in ("id", "version", *event_fields()) if k in original
         }
         changes = item.model_dump(exclude={"entry"}, exclude_none=True)
         if "start" in changes and base["end"] and "end" not in changes:
@@ -291,17 +302,17 @@ def edit(events, item, local):
             ).isoformat(timespec="minutes")
         base.update(changes)
     cmd = Event(kind="event", **base)
-    require(cmd.start > local, "Choose a future time.")
+    require(cmd.start > local, copy_text("errors.future"))
     require(
         not any(ev["id"] != cmd.id and ev["start"] == cmd.start for ev in events),
-        "That time is already reserved.",
+        copy_text("errors.reserved"),
     )
     if original is None:
-        lines = [f"Add {label(base)} ({cmd.event_type})"]
+        lines = [copy_text("drafts.add", event=label(base), event_type=cmd.event_type)]
         if cmd.end:
-            lines.append(f"Ends {when(cmd.end)}")
+            lines.append(copy_text("drafts.ends", time=when(cmd.end)))
         if cmd.description:
-            lines.append(f"Description · {cmd.description}")
+            lines.append(copy_text("drafts.details", description=cmd.description))
         return cmd.model_dump(), "\n".join(lines)
     updated = cmd.model_dump()
     before, after = dict(original), dict(updated)
@@ -312,9 +323,11 @@ def edit(events, item, local):
             before[key] = when(old, include_year=include_year)
         if new:
             after[key] = when(new, include_year=include_year)
-    lines = differences(before, after, EVENT_FIELDS)
-    require(lines, "Those event details are already up to date.")
-    return updated, "Update " + label(original) + "\n" + "\n".join(lines)
+    lines = differences(before, after, event_fields())
+    require(lines, copy_text("errors.event_unchanged"))
+    return updated, copy_text("drafts.update") + label(original) + "\n" + "\n".join(
+        lines
+    )
 
 
 def player_command(person, role, groups):
@@ -346,7 +359,7 @@ def membership_scope(data, player_ids, group_id):
 
 def membership_changes(data, items):
     first = items[0]
-    require(first.group, "Which group should I update?")
+    require(first.group, copy_text("errors.group"))
     group = unique(data["groups"], first.group, kind="group")
     add = first.action == "add_to_group"
     seen = set()
@@ -358,14 +371,14 @@ def membership_changes(data, items):
             and item.group
             and item.group.casefold() == group["name"].casefold()
             and item.entry is None,
-            "Choose one group and either add or remove players in each request.",
+            copy_text("errors.membership"),
         )
         person = unique(data["players"], item.person)
         require(
             person["role"] in ("member", "admin"),
-            "Only approved team members can be assigned to groups.",
+            copy_text("errors.approved"),
         )
-        require(person["id"] not in seen, "List each player only once.")
+        require(person["id"] not in seen, copy_text("errors.repeat"))
         seen.add(person["id"])
         groups = set(person["groups"])
         if (group["id"] in groups) == add:
@@ -373,16 +386,32 @@ def membership_changes(data, items):
             continue
         (groups.add if add else groups.remove)(group["id"])
         actions.append(player_command(person, person["role"], groups))
-    require(actions, "All requested memberships are already up to date.")
+    require(actions, copy_text("errors.group_unchanged"))
     count = len(actions)
     verb, direction = ("add", "to") if add else ("remove", "from")
     if count == 1:
-        lines = [f"I can {verb} {actions[0]['name']} {direction} {group['name']}."]
+        lines = [
+            copy_text(
+                "drafts.membership",
+                verb=verb,
+                name=actions[0]["name"],
+                direction=direction,
+                group=group["name"],
+            )
+        ]
     else:
-        lines = [f"I can {verb} {count} players {direction} {group['name']}."]
+        lines = [
+            copy_text(
+                "drafts.memberships",
+                verb=verb,
+                count=count,
+                direction=direction,
+                group=group["name"],
+            )
+        ]
         lines.extend("• " + action["name"] for action in actions)
     if unchanged:
-        lines.append("Already up to date: " + ", ".join(unchanged))
+        lines.append(copy_text("drafts.unchanged") + ", ".join(unchanged))
     return reviewed(actions, ["\n".join(lines)]) | {
         "membership": membership_scope(data, seen, group["id"])
     }
@@ -396,28 +425,26 @@ def team(data, events, item, local):
             and not any(
                 g["name"].casefold() == item.group.casefold() for g in data["groups"]
             ),
-            "Choose a new group name.",
+            copy_text("errors.group_name"),
         )
-        return Group(
-            kind="group", name=item.group
-        ).model_dump(), f"I can create a group called {item.group}."
+        return Group(kind="group", name=item.group).model_dump(), copy_text(
+            "drafts.create_group", group=item.group
+        )
     if action == "approve":
         person = unique(data["players"], item.person)
         require(
             person.get("registration_status") == "submitted",
-            "This player needs to submit a registration in chat first.",
+            copy_text("errors.not_submitted"),
         )
-        return player_command(
-            person, "member", person["groups"]
-        ), f"I can approve {person['name']} as a team member."
+        return player_command(person, "member", person["groups"]), copy_text(
+            "drafts.approve", name=person["name"]
+        )
     e = entry(events, item.entry)
-    require(
-        not e["cancelled"] and e["start"] > local, "Select an upcoming active event."
-    )
+    require(not e["cancelled"] and e["start"] > local, copy_text("errors.active"))
     if action == "invite":
         return Invite(
             kind="invite", event=e["id"], version=e["version"]
-        ).model_dump(), "I can create a guest invitation for " + label(e) + "."
+        ).model_dump(), copy_text("drafts.invite") + label(e) + "."
     if action == "revoke_guest":
         person = unique(data["players"], item.person)
         invites = [
@@ -425,33 +452,31 @@ def team(data, events, item, local):
             for i in data["invites"]
             if i["player"] == person["id"] and i["event"] == e["id"]
         ]
-        require(len(invites) == 1, "No matching invitation.")
-        return Revoke(
-            kind="revoke", id=invites[0]["id"]
-        ).model_dump(), f"I can revoke {person['name']}’s invitation to {label(e)}."
+        require(len(invites) == 1, copy_text("errors.no_invite"))
+        return Revoke(kind="revoke", id=invites[0]["id"]).model_dump(), copy_text(
+            "drafts.revoke", name=person["name"], event=label(e)
+        )
     require(isinstance(item, Notice))
     require(
         (item.audience == "group") == bool(item.group),
-        "Choose everyone or specify one group.",
+        copy_text("errors.audience"),
     )
     group = unique(data["groups"], item.group, kind="group") if item.group else None
     gid = group["id"] if group else None
-    audience = group["name"] if group else "Everyone"
+    audience = group["name"] if group else copy_text("drafts.everyone")
     if item.send_at:
         datetime.strptime(item.send_at, "%Y-%m-%dT%H:%M")
-        require(
-            local < item.send_at < e["start"], "Choose a future time before the event."
-        )
+        require(local < item.send_at < e["start"], copy_text("errors.send_time"))
     channel = item.channel or ("group" if action == "notify" else "private")
     require(
         action != "notify" or channel == "group",
-        "Event updates go to the announcement group.",
+        copy_text("errors.channel"),
     )
     destination = data.get("announcement") or {}
     if channel == "group":
         require(
             destination.get("connected"),
-            "Ask the owner to link an announcement group in /admin first.",
+            copy_text("errors.destination"),
         )
     targets = [
         p
@@ -466,20 +491,34 @@ def team(data, events, item, local):
     ]
     require(
         targets,
-        "Nobody in that audience needs this message. Try another group or event.",
+        copy_text("errors.no_targets"),
     )
-    description = "RSVP reminder" if action == "remind" else "Event update"
-    recipients = "awaiting an RSVP" if action == "remind" else "attending"
-    send_time = when(item.send_at) if item.send_at else "after you confirm"
-    people = "person" if len(targets) == 1 else "people"
-    line = (
-        f"{description} · {label(e)}\n"
-        f"{audience} · {len(targets)} {people} {recipients}\n"
+    description = (
+        copy_text("reminders.reminder")
+        if action == "remind"
+        else copy_text("drafts.update_label")
+    )
+    recipients = (
+        copy_text("drafts.awaiting")
+        if action == "remind"
+        else copy_text("drafts.attending")
+    )
+    send_time = when(item.send_at) if item.send_at else copy_text("drafts.immediate")
+    line = copy_text(
+        "drafts.notice",
+        description=description,
+        event=label(e),
+        audience=audience,
+        count=len(targets),
+        people=copy_text("general.person" if len(targets) == 1 else "general.people"),
+        recipients=recipients,
     )
     if channel == "group":
-        line += f"Post once to {destination['title']} {send_time}. Everyone in the Telegram group can read it."
+        line += copy_text(
+            "drafts.post", title=destination["title"], send_time=send_time
+        )
     else:
-        line += f"Send private messages {send_time}."
+        line += copy_text("drafts.send", send_time=send_time)
         names = ", ".join(p["name"] for p in targets)
         if len(line) + len(names) < 3200:
             line += "\n" + names
@@ -497,19 +536,19 @@ def team(data, events, item, local):
 
 
 def reviewed(actions, lines):
-    preview = "\n\n".join([*lines, CONFIRM_HINT])
+    preview = "\n\n".join(
+        [*lines, copy_text("drafts.confirm_hint", button=copy_text("general.confirm"))]
+    )
     require(
         len(preview) <= 3300,
-        "That’s a lot to review in one message. Could you split it into smaller batches?",
+        copy_text("errors.too_long"),
     )
     return dict(actions=actions, preview=preview)
 
 
 def build(data, local, tool, items, previous=None):
     require(allowed(data, "reply"))
-    require(
-        type(items) is list and 1 <= len(items) <= 32, "Review 1 to 32 changes at once."
-    )
+    require(type(items) is list and 1 <= len(items) <= 32, copy_text("errors.batch"))
     events = calendar(data)
     if tool != "draft_rsvps":
         require(allowed(data, "manage"))
@@ -520,7 +559,7 @@ def build(data, local, tool, items, previous=None):
             return membership_changes(data, changes)
         require(
             len(changes) == 1,
-            "Only group membership changes can include multiple players. Request other team actions separately.",
+            copy_text("errors.single"),
         )
         cmd, line = team(data, events, changes[0], local)
         return reviewed([cmd], [line])
@@ -536,11 +575,11 @@ def build(data, local, tool, items, previous=None):
         if tool == "draft_rsvps":
             item = Vote.model_validate(raw)
             e = entry(events, item.entry)
-            require(e["start"] > local, "Choose an upcoming event.")
+            require(e["start"] > local, copy_text("errors.choose_upcoming"))
             cmd, line = vote(data, e, item, prior.get(e["id"]))
             key = e["id"]
         else:
-            require(tool in EVENT_TOOLS, "Unknown event action.")
+            require(tool in EVENT_TOOLS, copy_text("errors.operation"))
             change = EVENT_TOOLS[tool].model_validate(raw)
             if (
                 isinstance(change, Status)
@@ -550,14 +589,14 @@ def build(data, local, tool, items, previous=None):
                 continue
             cmd, line = edit(events, change, local)
             key = cmd.get("event") or cmd.get("id") or cmd["start"]
-        require(key not in seen, "Choose one change per event.")
+        require(key not in seen, copy_text("errors.one_change"))
         seen.add(key)
         actions.append(cmd)
         lines.append(line)
-    require(actions, "Those events are already cancelled.")
+    require(actions, copy_text("errors.already_cancelled"))
     if tool in EVENT_TOOLS and tool != "draft_new_events":
         require(
             len({a["kind"] for a in actions}) == 1,
-            "Review one event operation at a time.",
+            copy_text("errors.one_operation"),
         )
     return reviewed(actions, lines)

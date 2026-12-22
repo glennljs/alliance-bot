@@ -8,6 +8,7 @@ from datetime import datetime
 from .core import now, require
 from .drafts import event_name, when
 from .history import local_time, timestamp
+from .personalities import copy_text
 
 
 async def settings(tx):
@@ -37,6 +38,10 @@ async def recipients(tx, event, audience, roster=None, player=None):
         or (audience == "unanswered" and not row["answer"])
         or (audience == "attending" and row["answer"] in ("yes", "limited"))
     }
+
+
+def notice_buttons(event):
+    return [[(copy_text("reminders.view"), f"notice:{event}")]]
 
 
 async def enqueue(
@@ -103,7 +108,7 @@ async def enqueue(
                     dict(
                         notice=dict(guard, channel="private", player=player),
                         callback=None,
-                        buttons=[[("View event", f"notice:{event['id']}")]],
+                        buttons=notice_buttons(event["id"]),
                     ),
                 )
             )
@@ -121,14 +126,14 @@ async def queue_notice(tx, player, data, cmd, event):
     if cmd["send_at"]:
         require(
             cmd["send_at"] > local_time(tx),
-            "That send time has passed. Ask me to schedule it for a new time.",
+            copy_text("errors.past"),
         )
         due = timestamp(tx, cmd["send_at"])
     config = await settings(tx)
     if cmd["channel"] == "group":
         require(
             config["connected"] and config["generation"] == cmd["generation"],
-            "The announcement group changed. Review a fresh draft.",
+            copy_text("errors.group_changed"),
         )
     approved = set(cmd["targets"])
     targets = {
@@ -209,7 +214,7 @@ async def render(tx, tg, notice):
         return
     kind = notice["kind"]
     if kind == "test":
-        return "Alliance test announcement. This group is connected."
+        return copy_text("reminders.test_message")
     event = await tx.one(
         "SELECT * FROM events WHERE id=? AND start=? AND cancelled=0 AND start>?",
         notice["event"],
@@ -230,26 +235,30 @@ async def render(tx, tg, notice):
 
     title = event_name(event)
     if kind == "remind":
-        text = f"Quick reminder to RSVP for {title}."
+        text = copy_text("reminders.request", title=title)
         if group:
-            text = f"If you haven’t replied yet, please RSVP for {title}."
+            text = copy_text("reminders.group_request", title=title)
     elif kind == "notify":
-        text = f"Here are the latest details for {title}."
+        text = copy_text("reminders.update", title=title)
     else:
-        text = f"Event reminder · {title}"
+        text = copy_text("reminders.automatic", title=title)
     if group and notice["roster_name"]:
-        text = f"For {notice['roster_name']}\n{text}"
-    text += f"\nVenue: {event['location']}"
+        text = copy_text(
+            "reminders.audience", roster_name=notice["roster_name"], text=text
+        )
+    text += copy_text("reminders.venue", location=event["location"])
     if event["end"]:
-        text += "\nEnds " + when(event["end"])
+        text += copy_text("reminders.ends") + when(event["end"])
     if event["description"]:
         text += "\n\n" + event["description"]
     if not group:
-        text += "\nTap View event to " + (
-            "reply." if kind == "remind" else "see the RSVP options."
+        text += (
+            copy_text("reminders.reply", button=copy_text("reminders.view"))
+            if kind == "remind"
+            else copy_text("reminders.options", button=copy_text("reminders.view"))
         )
     elif kind == "remind":
-        text += "\nOpen /events in your private chat with the bot."
+        text += copy_text("reminders.open")
     return text
 
 

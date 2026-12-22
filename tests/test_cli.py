@@ -26,6 +26,7 @@ async def test_telegram_commands(cfg, monkeypatch, action):
         "start",
         "events",
         "settings",
+        "personality",
         "register",
         "join",
         "admin",
