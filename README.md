@@ -81,7 +81,7 @@ For upgrades, back up first, stop the service with `docker compose stop`, update
 
 ### One image, one environment file
 
-The standard image includes the pinned Infisical CLI and a startup wrapper. No separate image target, Compose override, host agent or Infisical-only credential file is required. Build-time downloads install the tool, not secret values. Secrets are fetched only when the container starts.
+The standard image includes the pinned Infisical CLI and a startup wrapper. No separate image target, Compose override, host agent or Infisical-only credential file is required. Build-time downloads install the tool, not secret values. Secrets are fetched at runtime whenever the wrapper runs, never during image builds.
 
 Copy `.env.example` to your ignored `.env` as above. It contains **all** variables: local bot secrets, non-secret settings, and optional Infisical configuration. Keep it private (`chmod 600 .env`) and do not commit real values. The Docker build context excludes it.
 
