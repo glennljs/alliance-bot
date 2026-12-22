@@ -4,7 +4,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.exceptions import TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from conftest import act, create, login, state, submitted_registration
 
 from alliance import hybrid
@@ -172,6 +172,114 @@ async def test_plain_text_event_description_draft(api, chat, monkeypatch):
     assert (
         next(e for e in await events() if e["id"] == event["id"])["description"] == ""
     )
+
+
+async def test_venue_revision_retires_only_delivered_draft(api, chat, monkeypatch):
+    owner, _, send = chat
+    bot = AsyncMock()
+    bot.send_message.return_value.message_id = 101
+
+    async def complete(cfg, messages, options):
+        item = dict(start="2030-01-03T19:00", location=messages[-1]["content"])
+        fn = dict(name="draft_new_events", arguments=json.dumps(dict(items=[item])))
+        return dict(tool_calls=[dict(id="1", function=fn)])
+
+    monkeypatch.setattr(hybrid, "complete", complete)
+    await send("Ling Zhen's house")
+    assert await deliver_one(api.db, bot)
+    await send("LZ's house")
+    latest = await send("LZ and Denise's house")
+    assert await deliver_one(api.db, bot)  # Skip undelivered intermediate version.
+    bot.delete_message.assert_not_awaited()
+    bot.send_message.side_effect = TelegramNetworkError(method=None, message="offline")
+    assert await deliver_one(api.db, bot)
+    bot.delete_message.assert_not_awaited()
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE deliveries SET due=0")
+    bot.send_message.side_effect = None
+    bot.send_message.return_value.message_id = 103
+    assert await deliver_one(api.db, bot)
+    assert "LZ and Denise's house" in bot.send_message.await_args.args[1]
+    bot.delete_message.assert_awaited_once_with(chat_id=11, message_id=101)
+    await send(latest["buttons"][0][0][1], True)
+    events = (await state(api, owner)).json()["events"]
+    assert any(e["location"] == "LZ and Denise's house" for e in events)
+
+
+async def test_correction_during_telegram_send(api, chat):
+    _, _, send = chat
+    bot = AsyncMock()
+
+    async def correct_while_sending(*args, **kwargs):
+        await send("Confirm")
+        return bot.send_message.return_value
+
+    bot.send_message.return_value.message_id = 101
+    bot.send_message.side_effect = correct_while_sending
+    await send("no")
+    assert await deliver_one(api.db, bot)
+    bot.send_message.side_effect = None
+    bot.send_message.return_value.message_id = 102
+    assert await deliver_one(api.db, bot)
+    bot.delete_message.assert_awaited_once_with(chat_id=11, message_id=101)
+
+
+@pytest.mark.parametrize("change", ["message", "series", "removed"])
+async def test_skip_cleanup_if_draft_changed_during_send(api, chat, change):
+    _, _, send = chat
+    bot = AsyncMock()
+    bot.send_message.return_value.message_id = 101
+    await send("no")
+    assert await deliver_one(api.db, bot)
+
+    async def replace_during_send(*args, **kwargs):
+        async with api.db.transaction() as tx:
+            if change == "message":
+                await tx.run("UPDATE recent SET draft_message=103")
+            elif change == "series":
+                await tx.run(
+                    "UPDATE recent SET context=json_set(context,'$.draft_series','other')"
+                )
+            else:
+                await tx.run("DELETE FROM recent")
+        return bot.send_message.return_value
+
+    await send("Confirm")
+    bot.send_message.return_value.message_id = 102
+    bot.send_message.side_effect = replace_during_send
+    assert await deliver_one(api.db, bot)
+    bot.delete_message.assert_not_awaited()
+    bot.edit_message_text.assert_not_awaited()
+    async with api.db.transaction() as tx:
+        row = await tx.one("SELECT draft_message FROM recent")
+        if change == "removed":
+            assert row is None
+        else:
+            assert row["draft_message"] == (103 if change == "message" else 101)
+
+
+@pytest.mark.parametrize("edit_fails", [True, False])
+async def test_draft_cleanup_is_best_effort(api, chat, edit_fails):
+    _, _, send = chat
+    bot = AsyncMock()
+    bot.send_message.return_value.message_id = 101
+    await send("no")
+    assert await deliver_one(api.db, bot)
+    bot.delete_message.side_effect = TelegramBadRequest(
+        method=None, message="can't delete"
+    )
+    if edit_fails:
+        bot.edit_message_text.side_effect = TelegramNetworkError(
+            method=None, message="offline"
+        )
+    bot.send_message.return_value.message_id = 102
+    latest = await send("Confirm")
+    assert await deliver_one(api.db, bot)
+    edit = bot.edit_message_text.await_args.kwargs
+    assert edit["message_id"] == 101 and edit["reply_markup"] is None
+    assert "replaced" in edit["text"]
+    assert not await deliver_one(api.db, bot)
+    assert "is set to No" in (await send(latest["buttons"][0][0][1], True))["text"]
 
 
 async def test_only_latest_button_can_save_once(api, chat):
@@ -771,6 +879,7 @@ async def test_membership_draft_checks_relevant_changes(
         if phase == "delivery":
             await change_team()
         bot = AsyncMock()
+        bot.send_message.return_value.message_id = 101
         assert await deliver_one(api.db, bot)
         sent = bot.send_message.await_args
         if conflict and phase == "delivery":

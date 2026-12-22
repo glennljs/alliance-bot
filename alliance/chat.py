@@ -612,6 +612,12 @@ async def refresh_view(tx, tg, body):
             pending = stored["pending"]
         if not conversation.response_current(data, pending, view["hybrid"]):
             body.update(text=TEAM_CHANGED, buttons=[])
+        elif view.get("draft_series"):
+            row = await tx.one(
+                "SELECT draft_message FROM recent WHERE player=?", player["id"]
+            )
+            body["draft_player"] = player["id"]
+            body["previous_draft"] = row["draft_message"]
         return True
     if "page" in view:
         text, buttons = menu(data, tx.cfg, view["page"], view.get("category"))
@@ -662,6 +668,26 @@ async def deliver_message(bot, tg, body, markup, prompt):
                 raise
     sent = await bot.send_message(tg, body["text"], reply_markup=markup)
     return sent.message_id
+
+
+async def retire_draft(bot, tg, message_id):
+    try:
+        await bot.delete_message(chat_id=tg, message_id=message_id)
+        return
+    except TelegramBadRequest as exc:
+        if "message to delete not found" in exc.message.lower():
+            return
+    except TelegramAPIError:
+        pass
+    try:
+        await bot.edit_message_text(
+            chat_id=tg,
+            message_id=message_id,
+            text="This draft was replaced by a newer version.",
+            reply_markup=None,
+        )
+    except TelegramAPIError:
+        logging.getLogger(__name__).warning("Could not remove superseded draft")
 
 
 async def deliver_one(db, bot: Bot):
@@ -732,11 +758,28 @@ async def deliver_one(db, bot: Bot):
         logging.getLogger(__name__).warning(
             "Telegram delivery failed (%s)", type(exc).__name__
         )
+    retire_id = None
     async with db.transaction() as tx:
         if tracked:
             await reminders.outcome(
                 tx, notice, "sent" if message_id is not None else "failed"
             )
+        if message_id is not None and "draft_player" in body:
+            # Only the delivery that replaced this exact draft may retire it.
+            previous = body["previous_draft"]
+            updated = await tx.run(
+                """UPDATE recent SET draft_message=?
+                   WHERE player=(SELECT id FROM players WHERE id=? AND tg=?)
+                     AND json_extract(context,'$.draft_series')=?
+                     AND draft_message IS ?""",
+                message_id,
+                body["draft_player"],
+                job["tg"],
+                body["view"]["draft_series"],
+                previous,
+            )
+            if updated.rowcount == 1 and previous != message_id:
+                retire_id = previous
         if message_id is not None and prompt:
             await tx.run(
                 "UPDATE guided_flows SET prompt_message=? WHERE token=?",
@@ -752,6 +795,8 @@ async def deliver_one(db, bot: Bot):
                 guided,
             )
         await tx.run("DELETE FROM deliveries WHERE id=?", job["id"])
+    if retire_id:
+        await retire_draft(bot, job["tg"], retire_id)
     if body["callback"]:
         try:
             await bot.answer_callback_query(body["callback"])

@@ -77,23 +77,36 @@ def response_current(data, pending, stamp):
     return fingerprint(data) == stamp
 
 
-async def remember(tx, p, context, question, response):
+async def remember(tx, p, context, question, response, *, menu=False):
     text, pending = response
     # Clarifications can retain a draft for correction without authorising it.
     token = secrets.token_urlsafe(16) if pending and not pending.get("paused") else None
+    # Keep a stable identifier while button tokens rotate on every revision.
+    series = context.get("draft_series") if pending and not menu else None
+    if token and not menu and not series:
+        series = secrets.token_urlsafe(16)
     history = context["history"] + [
         dict(role="user", content=question),
         dict(role="assistant", content=text),
     ]
+    revising = series is not None and series == context.get("draft_series")
     context = dict(
-        snapshot=context["snapshot"], history=history[-6:], pending=pending, token=token
+        snapshot=context["snapshot"],
+        history=history[-6:],
+        pending=pending,
+        token=token,
+        draft_series=series,
     )
     expires = now() + TTL
     await tx.run(
-        "INSERT OR REPLACE INTO recent(player,context,expires) VALUES(?,?,?)",
+        """INSERT INTO recent(player,context,expires) VALUES(?,?,?)
+           ON CONFLICT(player) DO UPDATE SET context=excluded.context,
+               expires=excluded.expires,
+               draft_message=CASE WHEN ? THEN recent.draft_message END""",
         p["id"],
         json.dumps(context),
         expires,
+        revising,
     )
     buttons = []
     if token:
@@ -112,6 +125,7 @@ async def remember(tx, p, context, question, response):
             hybrid=context["snapshot"],
             expires=expires,
             token=token,
+            draft_series=series if token else None,
         ),
     )
 

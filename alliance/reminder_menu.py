@@ -284,7 +284,7 @@ async def manual(tx, actor, action, args):
         data, local, "draft_notice", [dict(item, entry=entry, action="remind")]
     )
     return await conversation.remember(
-        tx, actor, ctx, "/remind", (plan["preview"], plan)
+        tx, actor, ctx, "/remind", (plan["preview"], plan), menu=True
     )
 
 
