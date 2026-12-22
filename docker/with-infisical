@@ -1,0 +1,29 @@
+#!/bin/sh
+# Also invoke explicitly for docker compose exec; exec bypasses ENTRYPOINT.
+set -eu
+umask 077
+
+: "${INFISICAL_DOMAIN:?Set INFISICAL_DOMAIN}"
+: "${INFISICAL_PROJECT_ID:?Set INFISICAL_PROJECT_ID}"
+: "${INFISICAL_ENVIRONMENT:?Set INFISICAL_ENVIRONMENT}"
+: "${INFISICAL_SECRET_PATH:?Set INFISICAL_SECRET_PATH}"
+: "${INFISICAL_UNIVERSAL_AUTH_CLIENT_ID:?Set INFISICAL_UNIVERSAL_AUTH_CLIENT_ID}"
+: "${INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET:?Set INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET}"
+[ "$#" -gt 0 ] || { printf '%s\n' 'with-infisical: command required' >&2; exit 1; }
+
+# Never reuse a deployment-time token on an automatic container restart.
+unset INFISICAL_TOKEN INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN
+INFISICAL_TOKEN="$(infisical --silent --telemetry=false login --method=universal-auth --plain)"
+[ -n "$INFISICAL_TOKEN" ] || { printf '%s\n' 'with-infisical: empty access token' >&2; exit 1; }
+export INFISICAL_TOKEN
+unset INFISICAL_UNIVERSAL_AUTH_CLIENT_ID INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET
+
+# Fetch these afresh; do not let stale Docker environment values shadow them.
+unset TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET OPENROUTER_API_KEY
+# Preserve host-owned non-secret settings (especially the persistent DB path).
+exec infisical --silent --telemetry=false sm run \
+    --projectId="$INFISICAL_PROJECT_ID" \
+    --env="$INFISICAL_ENVIRONMENT" \
+    --path="$INFISICAL_SECRET_PATH" \
+    --prefer-local-env --include-imports=false --expand=false --secret-overriding=false \
+    -- "$@"

@@ -79,6 +79,40 @@ docker compose exec alliance python -m alliance.cli setup
 
 For upgrades, back up first, stop the service with `docker compose stop`, update the checkout and repeat `docker compose up -d --build`. Recreate with `docker compose up -d --force-recreate` after editing .env and repeat setup after origin or secret changes. For restart loops, check `docker compose logs --tail 100 alliance` for migration failures, missing settings or volume permissions (UID 10001). Check for port conflicts if binding fails. Keep the same Compose project name to reuse the volume. `docker compose down` preserves it. **Adding `-v` deletes the volume.**
 
+### Optional: fetch application secrets from Infisical
+
+This is an opt-in deployment variant following [Infisical's startup-fetch pattern](https://infisical.com/docs/integrations/platforms/docker). Ordinary builds, `compose.yaml`, and the published GHCR image keep their existing `.env` behavior. The `infisical` build target adds the pinned CLI and a startup wrapper; it does **not** embed secret values in the image. The variant is built locally by Compose, not published by the current workflow.
+
+Requires Docker Compose **2.30.0 or newer**. The override replaces `env_file: .env`, rather than merging application secrets from it. Keep using the same checkout directory/project name and `alliance-data` volume when switching; stop any competing bot and back up the database before a cutover.
+
+1. Create a machine identity with read access only to the required project/environment/folder, to the extent your Infisical plan supports. Selectors are not permission boundaries. Store the existing `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, and (if used) `OPENROUTER_API_KEY` as **shared secrets** in `/alliance` in the `prod` environment. Do not rotate them during this migration. This wrapper fetches only that folder, without imports, recursion, or value expansion; use literal secret values.
+2. On the production host, create `/etc/infisical/alliance.env` outside the checkout from `deploy/infisical.env.example`, owned by the deployment user with directory mode `0700` and file mode `0600`. Fill it privately with the machine identity credentials, project ID, reachable Infisical URL, owner ID and public URL. Do not commit it. Use plain `KEY=value` lines: the raw env-file format preserves `$` and quotes literally, so do not add shell quoting around values. Compose reads this file as the invoking user; the container does not mount it. A root-owned file requires running Compose as root. A different location can be selected with `ALLIANCE_INFISICAL_ENV_FILE`.
+3. From the repository root, use this explicit command prefix for **every** deployment and maintenance command:
+
+```sh
+dc() { docker compose --env-file /dev/null -f compose.yaml -f compose.infisical.yaml "$@"; }
+dc config --quiet
+dc up -d --build
+dc ps
+```
+
+The host credential file replaces the application-secret `.env`, but production is **not credential-free**. Credentials are supplied in Docker's configured environment and are visible to privileged Docker/host users. The wrapper exchanges them for a fresh token on each start, removes the client credentials from its child environment, fetches secrets, then runs the existing migrations and single-worker server as UID 10001. Non-secret host settings take precedence over same-named Infisical values, preserving the persistent SQLite path. The three application-secret variables are cleared before fetching so stale host values cannot override Infisical.
+
+`docker compose exec` bypasses the entrypoint and does not inherit the server's dynamically fetched environment. Invoke the wrapper explicitly for webhook setup and other secret-dependent exec commands:
+
+```sh
+dc exec alliance with-infisical python -m alliance.cli setup
+```
+
+In contrast, `dc run --rm alliance <command>` automatically uses the entrypoint and fetches secrets before the command, without implicitly running migrations. Substitute `dc` for `docker compose` in the backup/restore examples below. If Infisical is unavailable during emergency offline backup/restore, `dc run --rm --entrypoint sh alliance -ec '<storage-only command>'` explicitly bypasses fetching; this is for storage operations only, not a server fallback.
+
+**Lifecycle and acceptance checks:**
+
+- Authentication or fetch failures stop startup; there is no offline secret cache or `.env` fallback. A restarted container needs Infisical/network availability. A running bot continues using its already loaded values if Infisical later goes down.
+- Secrets are fetched at startup, not watched. After changing a secret, restart the bot deliberately; after changing the host credential/configuration file, recreate it with `dc up -d --force-recreate`. Coordinate webhook-secret changes with `setup` so Telegram and the bot agree.
+- Before production acceptance, test with a dedicated development bot: check `/healthz`, `/app/`, rejection of an unsigned webhook, wrapped `setup`, and a real Telegram interaction. Repeat after `dc restart alliance`; verify graceful shutdown and preserved data. Confirm a denied identity or unreachable Infisical prevents startup. Local wrapper tests use a fake CLI and do not prove live authentication.
+- Rollback: restore the previous application-secret `.env` privately, retain the same project/volume, and run the original `docker compose up -d --build --force-recreate` without the override. Do not use `down -v`. Reverting secret delivery does not roll back database migrations or changes made at Telegram.
+
 ### Docker backups and local database import
 
 Build the image before running one-off commands. Generate a private key once, or reuse your existing key. Keep it separate from the encrypted off-site archives. The examples use a private local staging directory.

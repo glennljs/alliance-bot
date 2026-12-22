@@ -25,7 +25,9 @@ jobs:
       - run: uv run --locked pytest -q
       - name: Check Dockerfile without publishing
         if: github.event_name == 'pull_request'
-        run: docker build .
+        run: |
+          docker build .
+          docker build --target infisical .
 
   publish:
     needs: check

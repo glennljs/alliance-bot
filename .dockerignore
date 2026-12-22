@@ -3,6 +3,7 @@
 !pyproject.toml
 !uv.lock
 !alembic.ini
+!docker/with-infisical
 !alliance/*.py
 !migrations/env.py
 !migrations/versions/*.py
