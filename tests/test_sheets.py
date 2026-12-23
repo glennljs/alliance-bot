@@ -228,3 +228,112 @@ def test_initial_publish_and_protected_tab_zero(cfg, monkeypatch):
         "addProtectedRange" not in r
         for r in session.post.call_args.kwargs["json"]["requests"]
     )
+
+
+@pytest.mark.parametrize("stage", ["freeze_due", "load_team", "matrix", "digest"])
+async def test_preparation_failure_and_recovery(api, monkeypatch, stage):
+    db = api.db
+    enable(db)
+    await login(api, 11)
+    upload = Mock()
+    monkeypatch.setattr(sheets, "upload", upload)
+    await sheets.publish_once(db)
+    async with db.transaction() as tx:
+        owner = await tx.one("SELECT * FROM players WHERE tg=11")
+        await manual(tx, owner, {"text": "/sync", "callback": None})
+
+    def fail(*args, **kwargs):
+        raise ValueError("sensitive")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sheets, stage, fail)
+        for failures in range(1, 6):
+            assert await sheets.publish_once(db) == failures
+    upload.assert_called_once()
+    assert await sheets.publish_once(db) == 0
+    assert upload.call_count == 2
+    async with db.transaction() as tx:
+        messages = [
+            json.loads(r["body"])["text"]
+            for r in await tx.rows("SELECT body FROM deliveries ORDER BY id")
+        ]
+        assert len(messages) == 3
+        assert all("ValueError" in m and "sensitive" not in m for m in messages[:2])
+        assert "published" in messages[2]
+        assert await tx.one(
+            "SELECT 1 FROM sheet_sync WHERE failures=0 AND published=revision"
+        )
+
+
+async def test_month_rollover_during_upload(api, monkeypatch):
+    db = api.db
+    enable(db)
+    clock = Mock()
+    clock.now.return_value = sheets.datetime(2030, 12, 31, 23, 59, tzinfo=db.cfg.zone)
+    january = sheets.datetime(2031, 1, 1, tzinfo=db.cfg.zone)
+    monkeypatch.setattr(sheets, "datetime", clock)
+    months = []
+
+    def render(data, local_time, destination):
+        months.append(local_time[:7])
+        return [local_time]
+
+    def upload(*args):
+        clock.now.return_value = january
+
+    monkeypatch.setattr(sheets, "matrix", render)
+    monkeypatch.setattr(sheets, "upload", upload)
+    task = asyncio.create_task(sheets.publisher(db))
+    try:
+        async with asyncio.timeout(3):
+            while len(months) < 2:
+                await asyncio.sleep(0.01)
+        assert months == ["2030-12", "2031-01"]
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_event_visibility_and_next_cutoff(api):
+    owner = await login(api, 11)
+    await create(api, owner, "09")
+    await create(api, owner, 10)
+    await create(api, owner, 11)
+    db = api.db
+    async with db.transaction() as tx:
+        await tx.run("UPDATE events SET end='2030-01-01T12:00' WHERE id=1")
+        data = {}
+        await sheets.load_team(tx, data)
+
+    start = sheets.datetime(2030, 1, 1, 9, 30, tzinfo=db.cfg.zone)
+    assert await sheets.next_refresh(db, start) == start.replace(hour=10, minute=0)
+    assert await sheets.next_refresh(db, start.replace(hour=11)) == start.replace(
+        hour=12, minute=0
+    )
+
+    rendered = matrix(data, "2030-01-01T10:00", "https://example.com/#gid=0")
+    assert rendered[3] == [False, True, False]
+    requests = batch(0, rendered, "now", {"rowCount": 1000, "columnCount": 6})
+    changes = [
+        r["updateDimensionProperties"]
+        for r in requests
+        if "updateDimensionProperties" in r
+    ]
+    assert [
+        (
+            c["range"]["startIndex"],
+            c["range"]["endIndex"],
+            c["properties"]["hiddenByUser"],
+        )
+        for c in changes
+        if c["fields"] == "hiddenByUser"
+    ] == [(1, 2, False), (2, 3, True), (3, 4, False), (4, 6, False)]
+    past = matrix(data, "2030-01-01T12:00", "")
+    assert all(past[3])
+    assert "No upcoming events" in values(past[0])[0][0]
+    data["events"][-1]["start"] = "2030-01-02T11:00"
+    moved = matrix(data, "2030-01-01T12:00", "https://example.com/#gid=0")
+    assert moved[3] == [True, True, False]
+    assert moved[0][0][0]["userEnteredFormat"]["textFormat"]["link"]["uri"].endswith(
+        "&range=D1"
+    )

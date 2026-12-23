@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from datetime import datetime
+from itertools import groupby
 
 from .attendance import event_players
 from .drafts import clock_time
@@ -109,8 +110,10 @@ def summary_cell(counts, key, style):
     return result
 
 
-def matrix(data, month, url):
+def matrix(data, local_time, url):
+    month = local_time[:7]
     events = [e for e in data["events"] if not e["cancelled"]]
+    hidden = [(e.get("end") or e["start"]) <= local_time for e in events]
     grouping = data["settings"]["grouping"]
     replies = {(r["event"], r["player"]): r for r in data["replies"]}
     names = defaultdict(dict)
@@ -155,12 +158,12 @@ def matrix(data, month, url):
                 "name"
             ]
 
-    target = next((i for i, m in enumerate(months, 2) if m >= month), None)
+    target = next((i for i, past in enumerate(hidden, 2) if not past), None)
     link = f"{url}&range={column_name(target)}1" if target else None
     label = (
         "Jump to " + datetime.strptime(months[target - 2], "%Y-%m").strftime("%b %Y")
         if target
-        else "Attendance"
+        else "No upcoming events"
     )
     player_count = len(
         {pid for section_players in names.values() for pid in section_players}
@@ -196,11 +199,11 @@ def matrix(data, month, url):
                 )
             rows.append(row)
     rows.append([cell("Last published", "heading", left=True)])
-    return rows, frozen, months
+    return rows, frozen, months, hidden
 
 
 def batch(sheet_id, rendered, timestamp, grid):
-    rows, frozen, months = rendered
+    rows, frozen, months, hidden = rendered
     rows[-1] = [cell("Last published\n" + timestamp, "heading", left=True)]
     width = len(months) + 1
     properties = dict(
@@ -242,6 +245,32 @@ def batch(sheet_id, rendered, timestamp, grid):
                     )
                 }
             )
+
+    # A reschedule can move an upcoming event into a previously hidden column.
+    # Clear leftover hidden columns too when cancellations shrink the matrix.
+    def visibility(start, end, past):
+        requests.append(
+            {
+                "updateDimensionProperties": dict(
+                    range=dict(
+                        sheetId=sheet_id,
+                        dimension="COLUMNS",
+                        startIndex=start,
+                        endIndex=end,
+                    ),
+                    properties=dict(hiddenByUser=past),
+                    fields="hiddenByUser",
+                )
+            }
+        )
+
+    start = 1
+    for past, columns in groupby(hidden):
+        end = start + sum(1 for _ in columns)
+        visibility(start, end, past)
+        start = end
+    if start < properties["columnCount"]:
+        visibility(start, properties["columnCount"], False)
     for i, month in enumerate(months, 1):
         if i > 1 and month != months[i - 2]:
             requests.append(

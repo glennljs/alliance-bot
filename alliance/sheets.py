@@ -138,56 +138,83 @@ async def record_result(db, state, destination, content_hash, timestamp, error):
 async def publish_once(db):
     cfg = db.cfg
     destination = f"https://docs.google.com/spreadsheets/d/{cfg.google_spreadsheet_id}/edit#gid={cfg.google_sheet_id}"
-    async with db.transaction() as tx:
-        await freeze_due(tx)
-        data = {}
-        await load_team(tx, data)
-        state = await tx.one("SELECT * FROM sheet_sync")
-        force = await tx.one("SELECT 1 FROM sheet_requests LIMIT 1")
-    now = datetime.now(cfg.zone)
-    rendered = matrix(data, now.strftime("%Y-%m"), destination)
-    content_hash = digest(json.dumps(rendered, sort_keys=True))
-    first = state["destination"] != destination
-    if not first and not force and content_hash == state["content_hash"]:
-        async with db.transaction() as tx:
-            await tx.run("UPDATE sheet_sync SET published=?", state["revision"])
-        return 0
-
-    # A timeout may mean Google applied the batch. Even a later revert must republish.
-    async with db.transaction() as tx:
-        await tx.run("UPDATE sheet_sync SET content_hash=NULL")
-    timestamp = now.strftime("%d %b %Y %H:%M:%S %Z")
-    error = None
+    state = None
+    content_hash = timestamp = error = None
     try:
+        async with db.transaction() as tx:
+            # Keep the committed revision for reporting if roster capture rolls back.
+            state = await tx.one("SELECT * FROM sheet_sync")
+            await freeze_due(tx)
+            data = {}
+            await load_team(tx, data)
+            force = await tx.one("SELECT 1 FROM sheet_requests LIMIT 1")
+            snapshot = await tx.one("SELECT * FROM sheet_sync")
+        state = snapshot
+        now = datetime.now(cfg.zone)
+        rendered = matrix(data, now.strftime("%Y-%m-%dT%H:%M"), destination)
+        content_hash = digest(json.dumps(rendered, sort_keys=True))
+        first = state["destination"] != destination
+        # Retry a failed forced refresh even when the local data is unchanged.
+        if (
+            not first
+            and not force
+            and not state["failures"]
+            and content_hash == state["content_hash"]
+        ):
+            async with db.transaction() as tx:
+                await tx.run("UPDATE sheet_sync SET published=?", state["revision"])
+            return 0
+
+        # A timeout may mean Google applied the batch. Even a later revert must republish.
+        async with db.transaction() as tx:
+            await tx.run("UPDATE sheet_sync SET content_hash=NULL")
+        timestamp = now.strftime("%d %b %Y %H:%M:%S %Z")
         await asyncio.to_thread(upload, cfg, rendered, timestamp, first)
     except HTTPError as exc:
         error = f"HTTP {exc.response.status_code}"
     except SheetSetupError as exc:
         error = str(exc)
     except Exception as exc:
+        if state is None:
+            raise
         error = type(exc).__name__
     if error:
         log.warning("Sheets publish failed (%s)", error)
     return await record_result(db, state, destination, content_hash, timestamp, error)
 
 
+async def next_refresh(db, started):
+    # Use the time before publishing so a cutoff crossed during upload wakes us immediately.
+    next_month = (started.replace(day=1) + timedelta(days=32)).replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+    async with db.transaction() as tx:
+        row = await tx.one(
+            """SELECT MIN(COALESCE(end, start)) AS cutoff FROM events
+               WHERE cancelled=0 AND COALESCE(end, start)>?""",
+            started.strftime("%Y-%m-%dT%H:%M"),
+        )
+    if row["cutoff"]:
+        cutoff = datetime.fromisoformat(row["cutoff"]).replace(tzinfo=db.cfg.zone)
+        return min(next_month, cutoff)
+    return next_month
+
+
 async def publisher(db):
     while True:
         try:
             db.sheet_changed.clear()
+            started = datetime.now(db.cfg.zone)
             failures = await publish_once(db)
             if failures:
                 delay = min(300, 2 ** min(failures, 9))
                 await asyncio.sleep(random.uniform(delay / 2, delay))
                 continue
-            # The month link and highlight also change without a database write.
+            deadline = await next_refresh(db, started)
             now = datetime.now(db.cfg.zone)
-            next_month = (now.replace(day=1) + timedelta(days=32)).replace(
-                day=1, hour=0, minute=0, second=0, microsecond=0
-            )
             try:
                 await asyncio.wait_for(
-                    db.sheet_changed.wait(), next_month.timestamp() - now.timestamp()
+                    db.sheet_changed.wait(), deadline.timestamp() - now.timestamp()
                 )
             except TimeoutError:
                 pass
