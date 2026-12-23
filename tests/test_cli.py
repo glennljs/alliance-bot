@@ -1,9 +1,10 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from alliance import cli
+from alliance import api, cli
 
 
 @pytest.mark.parametrize("action", ["setup", "commands"])
@@ -30,8 +31,38 @@ async def test_telegram_commands(cfg, monkeypatch, action):
         "register",
         "join",
         "admin",
+        "announcement",
         "cancel",
     ]
     assert bot.set_webhook.await_count == (action == "setup")
     assert bot.set_chat_menu_button.await_count == (action == "setup")
     bot.delete_webhook.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_worker_startup_syncs_menu(cfg, monkeypatch, caplog, failure):
+    bot = AsyncMock()
+    if failure:
+        bot.set_my_commands.side_effect = TimeoutError("private request URL")
+    monkeypatch.setattr(api, "Bot", lambda token: bot)
+    monkeypatch.setattr(api, "scheduler", AsyncMock())
+    monkeypatch.setattr(api, "worker", AsyncMock())
+    app = api.create_app(cfg)
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0)
+        bot.set_my_commands.assert_awaited_once()
+        commands = bot.set_my_commands.await_args.kwargs["commands"]
+        assert "announcement" in [item.command for item in commands]
+        bot.set_webhook.assert_not_awaited()
+        bot.set_chat_menu_button.assert_not_awaited()
+        assert ("command menu sync failed" in caplog.text) == failure
+        assert "private request URL" not in caplog.text
+    bot.session.close.assert_awaited_once()
+
+
+async def test_no_menu_sync_without_workers(cfg, monkeypatch):
+    factory = AsyncMock()
+    monkeypatch.setattr(api, "Bot", factory)
+    app = api.create_app(cfg, workers=False)
+    async with app.router.lifespan_context(app):
+        factory.assert_not_called()

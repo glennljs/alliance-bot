@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from . import (
     admin,
+    announcements,
     conversation,
     hybrid,
     registration,
@@ -83,7 +84,13 @@ def extract(update: Update, bot_id):
         and reply.from_user
         and reply.from_user.id == bot_id
         and reply_text.startswith(
-            (registration.PROMPT_HEADER, settings.PROMPT_HEADER, RSVP_PROMPT_HEADER)
+            (
+                registration.PROMPT_HEADER,
+                settings.PROMPT_HEADER,
+                RSVP_PROMPT_HEADER,
+                announcements.PROMPT,
+                announcements.EDIT_PROMPT,
+            )
         )
         else None
     )
@@ -100,6 +107,10 @@ def extract(update: Update, bot_id):
             else None
         ),
         guided_reply=guided_reply,
+        announcement_reply=bool(
+            guided_reply
+            and reply_text.startswith((announcements.PROMPT, announcements.EDIT_PROMPT))
+        ),
         profile_reply=bool(
             guided_reply and reply_text.startswith(settings.PROMPT_HEADER)
         ),
@@ -308,8 +319,68 @@ async def handle_rsvp_prompt(tx, p, msg, text):
     return result
 
 
+async def manual_announcement(tx, p, msg, text):
+    require(allowed(p, "manage"), announcements.ACCESS)
+    current = None
+    if msg.get("announcement_reply"):
+        current = await registration.flow(tx, p)
+        require(
+            current
+            and current["step"] == "announcement"
+            and current["prompt_message"] == msg["guided_reply"],
+            "This prompt expired. Use /announcement again.",
+        )
+        message = msg["text"]
+    elif text == "/announcement":
+        await tx.run("DELETE FROM recent WHERE player=?", p["id"])
+        token = await registration.save_flow(tx, p, "announcement", {})
+        return (
+            announcements.PROMPT
+            + "Reply with the exact text to preview, or use /cancel.",
+            [],
+            {"prompt": token},
+        )
+    else:
+        message = msg["text"].lstrip().split(maxsplit=1)[1]
+    data = await snapshot(tx, p)
+    group = False
+    edit_prompt = None
+    if current and "group" in current["data"]:
+        editing = await conversation.state(tx, p, data)
+        require(editing.get("editing") == current["token"], copy_text("errors.draft"))
+        group = current["data"]["group"]
+        edit_prompt = current["prompt_message"]
+    plan = announcements.draft(data, message, group=group)
+    await tx.run(
+        "DELETE FROM guided_flows WHERE player=? AND step='announcement'", p["id"]
+    )
+    ctx = conversation.current_context(None, data)
+    preview, buttons, view = await conversation.remember(
+        tx, p, ctx, "/announcement", (plan["preview"], plan)
+    )
+    if edit_prompt:
+        view["edit_prompt"] = edit_prompt
+    return preview, buttons, view
+
+
 async def manual(tx, p, msg):
     text = msg["text"].strip()
+    if not msg["callback"]:
+        if text == "/cancel":
+            current = await registration.flow(tx, p)
+            if current and current["step"] == "announcement":
+                await tx.run("DELETE FROM guided_flows WHERE player=?", p["id"])
+                return "Announcement cancelled.", []
+            if not current:
+                context = await conversation.stored_state(tx, p)
+                pending = context and context.get("pending")
+                if pending and pending["actions"][0]["kind"] == "announcement":
+                    await tx.run("DELETE FROM recent WHERE player=?", p["id"])
+                    return "Announcement cancelled.", []
+        elif msg.get("announcement_reply") or text.split(maxsplit=1)[:1] == [
+            "/announcement"
+        ]:
+            return await manual_announcement(tx, p, msg, text)
     if not msg["callback"] and text == "/sync":
         require(allowed(p, "manage"))
         if not tx.cfg.sheets_enabled:
@@ -342,7 +413,7 @@ async def manual(tx, p, msg):
         return copy_text("errors.suspended"), []
     if msg["callback"]:
         command, *args = text.split(":")
-        if command in ("confirm", "discard"):
+        if command in ("confirm", "discard", "announce_group", "announce_edit"):
             return await conversation.decide(tx, p, text)
         if command == "vote":
             eid, ev, rev, answer = args
@@ -772,7 +843,7 @@ async def _deliver_one(db, bot, scope):
         scope.enter_context(using(style))
         tracked = "run" in notice
         if tracked:
-            if notice["channel"] == "private":
+            if notice["channel"] == "private" and notice["kind"] != "announcement":
                 body["buttons"] = reminders.notice_buttons(notice["event"])
             body["text"] = await reminders.render(tx, job["tg"], notice)
             if not body["text"]:
@@ -862,6 +933,18 @@ async def _deliver_one(db, bot, scope):
                 guided,
             )
         await tx.run("DELETE FROM deliveries WHERE id=?", job["id"])
+    # Clean up only after the revised preview has reached Telegram.
+    edit_prompt = (body.get("view") or {}).get("edit_prompt")
+    if (
+        edit_prompt
+        and "draft_player" in body
+        and message_id
+        and message_id != edit_prompt
+    ):
+        try:
+            await bot.delete_message(chat_id=job["tg"], message_id=edit_prompt)
+        except TelegramAPIError:
+            pass
     if retire_id:
         await retire_draft(bot, job["tg"], retire_id)
     if body["callback"]:

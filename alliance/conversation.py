@@ -3,6 +3,7 @@
 import json
 import secrets
 
+from . import announcements, registration
 from .attendance import apply, parse, snapshot
 from .core import allowed, digest, now, require
 from .drafts import (
@@ -14,7 +15,7 @@ from .drafts import (
 )
 from .history import local_time
 from .personalities import copy_text, current_personality
-from .reminders import queue_notice
+from .reminders import queue_announcement, queue_notice
 
 TTL = 900
 
@@ -116,7 +117,9 @@ async def remember(tx, p, context, question, response, *, menu=False):
             ]
         ]
         cmd = pending["actions"][0]
-        if cmd["kind"] == "remind":
+        if cmd["kind"] == "announcement":
+            buttons = announcements.buttons(cmd, pending["connected"], token)
+        elif cmd["kind"] == "remind":
             label = (
                 copy_text("drafts.group")
                 if cmd["channel"] == "private"
@@ -148,6 +151,9 @@ def confirmation(data, events, actions):
     cmd = actions[0]
     kind = cmd["kind"]
     count = len(actions)
+    if kind == "announcement":
+        extra = " and the Telegram group" if cmd["group"] else ""
+        return f"Announcement queued for {cmd['count']} private recipients{extra}."
     if kind == "reply":
         if count > 1:
             return copy_text("rsvp.batch", count=count)
@@ -271,6 +277,8 @@ async def commit(tx, p, data, actions):
             )
             require(change.rowcount, copy_text("errors.draft"))
             await tx.audit(p, kind, eid)
+        elif kind == "announcement":
+            await queue_announcement(tx, p, data, cmd)
         elif kind in ("remind", "notify"):
             await queue_notice(tx, p, data, cmd, events[eid])
         else:
@@ -291,6 +299,35 @@ async def decide(tx, p, text):
         ctx.get("pending") and ctx.get("token") == token,
         copy_text("errors.draft"),
     )
+    if action in ("announce_group", "announce_edit"):
+        cmd = ctx["pending"]["actions"][0]
+        require(cmd["kind"] == "announcement")
+        if action == "announce_edit":
+            require(allowed(p, "manage"), announcements.ACCESS)
+            prompt = await registration.save_flow(
+                tx, p, "announcement", {"group": cmd["group"]}
+            )
+            # Retire the old buttons and bind this reply to the same preview snapshot.
+            editing = dict(
+                snapshot=ctx["snapshot"], history=[], pending=None, editing=prompt
+            )
+            await tx.run(
+                "UPDATE recent SET context=?, expires=? WHERE player=?",
+                json.dumps(editing),
+                now() + TTL,
+                p["id"],
+            )
+            return (
+                announcements.EDIT_PROMPT
+                + "Reply with the full replacement text or /cancel.\n\n"
+                + cmd["text"],
+                [],
+                {"prompt": prompt},
+            )
+        plan = announcements.draft(data, cmd["text"], group=not cmd["group"])
+        return await remember(
+            tx, p, ctx, "Toggle Telegram group", (plan["preview"], plan)
+        )
     if action == "confirm":
         result = await commit(tx, p, data, ctx["pending"]["actions"])
     else:

@@ -9,12 +9,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from aiogram import Bot
-from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
+from aiogram.types import MenuButtonWebApp, WebAppInfo
 from cryptography.fernet import Fernet
 from sqlalchemy.engine import make_url
 
+from .commands import sync_commands
 from .core import Settings, Storage
-from .personalities import DEFAULT, render
 
 
 def path(cfg):
@@ -123,24 +123,7 @@ async def telegram(action):
     cfg = Settings()
     async with Bot(cfg.telegram_bot_token) as bot:
         if action in ("setup", "commands"):
-            await bot.set_my_commands(
-                commands=[
-                    BotCommand(
-                        command=name,
-                        description=render(DEFAULT, f"general.command_{name}"),
-                    )
-                    for name in (
-                        "start",
-                        "events",
-                        "settings",
-                        "personality",
-                        "register",
-                        "join",
-                        "admin",
-                        "cancel",
-                    )
-                ]
-            )
+            await sync_commands(bot)
             print("Default Telegram commands updated.")
             if action == "commands":
                 return

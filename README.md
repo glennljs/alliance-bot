@@ -168,7 +168,7 @@ curl -i -X POST http://127.0.0.1:8000/telegram/webhook
 uv run python -m alliance.cli setup
 ```
 
-Run `uv run python -m alliance.cli commands` to refresh only the default slash commands without changing the webhook or Mini App button.
+The bot syncs the default slash commands in the background on every worker startup. If Telegram is unavailable, the bot logs a warning and keeps running. To retry without restarting, run `uv run python -m alliance.cli commands`. Both paths leave the webhook and Mini App button unchanged.
 
 The only static mount is `/app/` from web/dist. The [Telegram launch signature](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) is checked server-side, with a five-minute freshness window. The app keeps a one-hour bearer session in memory. The database stores its digest. Every request resolves current access again. No public login or development bypass. Use the Telegram menu, including on desktop. In-app paths such as `/app/?event=1` and `/app/?page=Events` select authorized records only.
 
@@ -192,6 +192,10 @@ For a live check, approve a synthetic player, create a test event, update a repl
 
 For revision 010, run `uv run alembic upgrade head` before starting the updated worker. Rerun `uv run python -m alliance.cli setup` to receive bot membership changes. Use one server worker. Automatic reminders are enabled immediately for upcoming deadlines.
 
+- **/announcement** lets admins compose a team broadcast in private chat. Reply to the prompt or type `/announcement Bring your jerseys tomorrow!` to preview the exact text without AI. The bot signs the preview and all outgoing copies with the sending admin’s roster name on a separate line, e.g. `- Alex`. The recipient count includes active and inactive members, admins and guests with real Telegram IDs. Pending and suspended accounts are excluded.
+- For AI drafting, try “Announce tomorrow’s training venue to the whole team” and then “Make it shorter”. Check the wording and audience. Only the latest preview can be confirmed. Announcements leave the calendar unchanged.
+- **Edit message** lets you replace a manual or AI draft directly. Reply to the prompt with the full new text. The bot keeps the group selection and shows a fresh preview for confirmation.
+- **Include Telegram group** adds one post to the linked group. It starts off. **Confirm & Send** queues the same text for every destination. **Cancel** discards the draft. Check delivery counts under **/admin → Reminder history**.
 - **/remind** opens an upcoming event picker for admins in private chat. Select an event, review the unanswered players and tap **Confirm** to send DMs. **Change to group message** switches to one general post. **Discard** cancels the draft. The slash command works without OpenRouter.
 - “Remind everyone who hasn't responded to Thursday's training” opens the same preview. Ask for a roster group such as Juniors to narrow the audience, specify a send time to schedule it, or explicitly request a Telegram group post. “Notify attendees” prepares an event update for the linked announcement group. Everyone in that Telegram chat can read group posts, which omit player lists and individual responses.
 - **/admin → Announcement group** lets the owner link or replace the team-wide destination. Add the bot to a test group with permission to send messages. Copy the generated command into the group from the owner's account within ten minutes. Confirm the displayed group privately. Use **Test message** and confirm to verify posting. Relink after losing access. Ordinary group messages are ignored.
@@ -232,7 +236,7 @@ Admins can add or remove up to 32 players from one group per chat request. Check
 
 ### Maintaining bot personalities
 
-Revision 013 adds `player_preferences`. Deploy with the normal database upgrade and refresh Telegram’s command list with `uv run python -m alliance.cli commands`. The chooser offers Default, 😈 Ragebait for playful sports banter, 🎀 SG XMM for casual Singlish texting, 🗿 Nonchalant for terse one-liners, 🤨 Gaslighter for sarcastic Singlish and 🤩 Excessive Emojis for maximum confetti. Nonchalant replies “ok cool” after you confirm a single plain Yes in chat. Choose Default to switch back.
+Revision 013 adds `player_preferences`. Deploy with the normal database upgrade and restart the worker. The chooser offers Default, 😈 Ragebait for playful sports banter, 🎀 SG XMM for casual Singlish texting, 🗿 Nonchalant for terse one-liners, 🤨 Gaslighter for sarcastic Singlish and 🤩 Excessive Emojis for maximum confetti. Nonchalant replies “ok cool” after you confirm a single plain Yes in chat. Choose Default to switch back.
 
 1. Add a module in [alliance/personalities](alliance/personalities) defining a `Personality` from `.base`. Give it a stable `id` (1–24 lowercase ASCII letters, digits, underscores or hyphens), unique display `label` and style-only `instructions`. Supply an `examples` dictionary with a short in-character reply for each of `greeting`, `introduction`, `thanks`, `clarification` and `time`. See [SG XMM](alliance/personalities/sg_xmm.py). The shared prompt handles voice changes, factual accuracy and sensitive topics.
 2. Write `templates` for the common messages checked in [the personality tests](tests/test_personalities.py), including event previews and receipts. These messages bypass the model. Other overrides are optional. Copy the keys, named placeholders and slash commands from [default.py](alliance/personalities/default.py). The registry validates these at import. Omitted entries inherit Default. Telegram’s shared slash command descriptions always use Default.

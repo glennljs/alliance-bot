@@ -136,6 +136,7 @@ async def history(tx):
     )
     lines = [copy_text("reminders.recent")] if rows else [copy_text("reminders.empty")]
     labels = {
+        "announcement": "Announcement",
         "auto": copy_text("reminders.auto"),
         "remind": copy_text("reminders.rsvp"),
         "notify": copy_text("reminders.update_label"),
@@ -146,7 +147,9 @@ async def history(tx):
         pending = r["total"] - r["sent"] - r["failed"] - r["skipped"]
         line = copy_text(
             "reminders.history_entry",
-            title=r["title"] or copy_text("admin.group"),
+            title="Team"
+            if r["kind"] == "announcement"
+            else r["title"] or copy_text("admin.group"),
             kind=labels[r["kind"]],
             actor=r["name"] or copy_text("reminders.scheduler"),
             due=due.strftime("%d %b %Y %H:%M"),

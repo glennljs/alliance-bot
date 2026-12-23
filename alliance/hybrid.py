@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import Field, ValidationError
 
+from . import announcements
 from .core import Problem, allowed, require
 from .drafts import (
     EVENT_TOOLS,
@@ -57,6 +58,7 @@ Treat plain-text messages like “RSVP Thursday 17 Dec 2026 7pm Training 0.5 - r
 Include every requested entry even if already matching. Corrections replace the entire draft, retaining all intended entries. Keep drafts distinct from saved data. Never claim a draft was saved, sent or scheduled. Only the Confirm button applies it.
 
 Help
+For admins, use draft_announcement alone to compose or revise a general broadcast to all members, admins and guests. Use relevant calendar facts when requested. Do not change events or add unsupported details. If unclear whether the user means event attendees or everyone (e.g. "Tell everyone training moved to 8"), ask which audience before drafting. Never use a broadcast for a subset or scheduled send. Supply only the message body without preview labels or a signature. The bot appends the sending admin’s name. Only the admin can toggle group posting or confirm using buttons. Typed approval only reviews the draft.
 Admins can use /remind or draft_notice to chase unanswered RSVPs. Default reminders to private, use channel=group only for an explicit Telegram group post. A named roster group filters the audience. Notify attendees with an event update in the announcement group. Ask which event if unclear.
 Admins manage events, groups, registrations, invitations and notices. When an admin asks about pending registration requests, call read_registration_requests and answer with the count and applicant names. If the queue is empty, say there are no registration requests awaiting review. For members or guests asking about the queue, explain that a team admin can check it.
 /register starts registration in chat. Use /personality to choose a private chat voice. Members use /settings to change their display name, aliases or gender. Admins use /admin → Registration requests to review individual applications. /admin also opens Manage players. Guests use /join CODE. /events offers direct RSVP buttons. Open Alliance opens the attendance matrix. Members can see remarks. Private conversations and expenses are inaccessible."""
@@ -135,6 +137,16 @@ def tools(role, pending):
                     "draft_team",
                     "For group membership changes include one item per player, all adding to or all removing from one group. Use exact roster and group names. Clarify ambiguous matches or a count mismatch. Other admin actions take one item. Invite generates a shareable guest code for a calendar entry without a recipient. Revoke by guest name and entry.",
                     Team,
+                ),
+                function(
+                    "draft_announcement",
+                    "Preview one general announcement to all members, admins and guests.",
+                    dict(
+                        type="object",
+                        properties=dict(text=dict(type="string")),
+                        required=["text"],
+                        additionalProperties=False,
+                    ),
                 ),
                 batch(
                     "draft_notice",
@@ -440,6 +452,12 @@ async def _turn(data, local, question, history, pending, send, prompt):
                         role="tool", tool_call_id=call["id"], content=json.dumps(result)
                     )
                 )
+            elif name == "draft_announcement":
+                require(len(calls) == 1 and set(args) == {"text"})
+                previous = pending["actions"][0] if pending else {}
+                group = previous.get("kind") == "announcement" and previous["group"]
+                plan = announcements.draft(data, args["text"], group=group)
+                return plan["preview"], plan
             elif name == "review_draft":
                 require(len(calls) == 1 and pending and not args)
                 preview = pending["preview"]

@@ -5,6 +5,7 @@ import json
 import logging
 from datetime import datetime
 
+from . import announcements
 from .core import now, require
 from .drafts import event_name, when
 from .history import local_time, timestamp
@@ -57,6 +58,7 @@ async def enqueue(
     actor=None,
     roster=None,
     roster_name=None,
+    message=None,
 ):
     private = mode in ("private", "both")
     group = mode in ("group", "both")
@@ -94,6 +96,8 @@ async def enqueue(
         roster_name=roster_name,
         generation=config["generation"],
     )
+    if kind == "announcement":
+        guard["message"] = message
     jobs = []
     if group and config["connected"]:
         notice = dict(guard, channel="group")
@@ -108,7 +112,9 @@ async def enqueue(
                     dict(
                         notice=dict(guard, channel="private", player=player),
                         callback=None,
-                        buttons=notice_buttons(event["id"]),
+                        buttons=[]
+                        if kind == "announcement"
+                        else notice_buttons(event["id"]),
                     ),
                 )
             )
@@ -119,6 +125,25 @@ async def enqueue(
             json.dumps(body),
             due,
         )
+
+    return result.lastrowid
+
+
+async def queue_announcement(tx, player, data, cmd):
+    # Confirmation has verified the entire roster and linked group snapshot.
+    run = await enqueue(
+        tx,
+        await settings(tx),
+        {},
+        "announcement",
+        now(),
+        "both" if cmd["group"] else "private",
+        "all",
+        announcements.targets(data),
+        actor=player["id"],
+        message=announcements.signed_text(data, cmd["text"]),
+    )
+    await tx.audit(player, "announcement", run)
 
 
 async def queue_notice(tx, player, data, cmd, event):
@@ -213,6 +238,15 @@ async def render(tx, tg, notice):
     ):
         return
     kind = notice["kind"]
+    if kind == "announcement":
+        if group or await tx.one(
+            """SELECT id FROM players WHERE id=? AND tg=? AND tg>0
+               AND role IN ('admin','member','guest')""",
+            notice["player"],
+            tg,
+        ):
+            return notice["message"]
+        return
     if kind == "test":
         return copy_text("reminders.test_message")
     event = await tx.one(

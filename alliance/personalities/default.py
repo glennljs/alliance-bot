@@ -220,6 +220,7 @@ DEFAULT = Personality(
         "general.back": "Back",
         "general.cancel": "Cancel",
         "general.cancel_hint": "\nUse /cancel to exit.",
+        "general.command_announcement": "Preview a team announcement (admins only)",
         "general.command_admin": "Review registrations and manage player profiles",
         "general.command_cancel": "Exit the current setup or profile edit",
         "general.command_events": "Browse events and RSVP",

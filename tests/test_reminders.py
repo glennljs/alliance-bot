@@ -79,7 +79,7 @@ async def drain(api, bot):
 
 @pytest.fixture
 def send(api, bot):
-    async def submit(text, tg=11, callback=False, chat=None):
+    async def submit(text, tg=11, callback=False, chat=None, reply=None, menu_id=None):
         sender = dict(id=tg, first_name="Admin", is_bot=False)
         message = {
             "from": sender,
@@ -88,12 +88,22 @@ def send(api, bot):
             "text": text,
             "chat": chat or dict(id=tg, type="private"),
         }
+        if reply:
+            message["reply_to_message"] = {
+                **message,
+                "message_id": 123,
+                "text": reply["text"],
+                "from": dict(id=123456, first_name="Bot", is_bot=True),
+            }
         async with api.db.transaction() as tx:
             seq = (await tx.one("SELECT coalesce(max(id),0)+1 AS seq FROM updates"))[
                 "seq"
             ]
         update = dict(update_id=seq)
         if callback:
+            if menu_id:
+                message["message_id"] = menu_id
+                message["from"] = dict(id=123456, first_name="Bot", is_bot=True)
             update["callback_query"] = {
                 "id": "cb",
                 "from": sender,
@@ -366,3 +376,230 @@ async def test_delivery_resolves_latest_private_personality(
             assert button.text == "Test view" and button.callback_data.startswith(
                 "notice:"
             )
+
+
+async def test_announcement_prompt_and_both_destinations(team, api, bot, send):
+    assert "Only team admins" in (await send("/announcement", 22))["text"]
+    prompt = await send("/announcement")
+    await drain(api, bot)
+    message = "Bring <b>bibs</b>!\nSee you at 8 🎉"
+    preview = await send(message, reply=prompt)
+    message += "\n- Player 11"
+    assert preview["text"].endswith(message)
+    assert "Private recipients: 6" in preview["text"]
+    assert "Telegram group: Off" in preview["text"]
+    both = await send(button(preview, "Include"), callback=True)
+    assert "Telegram group: Team" in both["text"]
+    old = button(preview, "Confirm")
+    assert "expired" in (await send(old, callback=True))["text"]
+    confirm = button(both, "Confirm")
+    assert "expired" in (await send(confirm, 22, callback=True))["text"]
+    assert "queued" in (await send(confirm, callback=True))["text"]
+    assert "expired" in (await send(confirm, callback=True))["text"]
+    sent = await drain(api, bot)
+    assert sorted(tg for tg, text in sent if text == message) == [
+        -1000,
+        11,
+        22,
+        33,
+        44,
+        55,
+        66,
+    ]
+    assert all(
+        c.kwargs["reply_markup"] is None
+        for c in bot.send_message.await_args_list
+        if c.args[1] == message
+    )
+    history = await send("rem:history", callback=True)
+    assert "Announcement" in history["text"]
+    async with api.db.transaction() as tx:
+        assert await tx.one("SELECT sent, group_status FROM reminder_runs") == dict(
+            sent=6, group_status="sent"
+        )
+
+
+async def test_announcement_unlinked_and_cancel(team, api, bot, send):
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE reminder_settings SET connected=0")
+        await tx.run("DELETE FROM invites")
+    draft = await send("/announcement No practice")
+    assert "Unavailable" in draft["text"] and "Private recipients: 6" in draft["text"]
+    assert button(draft, "Edit message")
+    assert not any("Telegram group" in t for row in draft["buttons"] for t, _ in row)
+    await send(button(draft, "Cancel"), callback=True)
+    assert "expired" in (await send(button(draft, "Confirm"), callback=True))["text"]
+    assert "too long" in (await send("/announcement " + "a" * 4000))["text"]
+    assert not any(
+        text == "No practice\n- Player 11" for _, text in await drain(api, bot)
+    )
+    draft = await send("/announcement Jerseys arrived")
+    await send(button(draft, "Confirm"), callback=True)
+    assert sorted(
+        tg
+        for tg, text in await drain(api, bot)
+        if text == "Jerseys arrived\n- Player 11"
+    ) == [11, 22, 33, 44, 55, 66]
+
+
+async def test_announcement_recheck_delivery(team, api, bot, send):
+    draft = await send("/announcement Uniforms")
+    both = await send(button(draft, "Include"), callback=True)
+    await send(button(both, "Confirm"), callback=True)
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE reminder_settings SET chat=-2000,generation=generation+1")
+        await tx.run("UPDATE players SET role='suspended' WHERE tg=22")
+    assert sorted(
+        tg for tg, text in await drain(api, bot) if text == "Uniforms\n- Player 11"
+    ) == [
+        11,
+        33,
+        44,
+        55,
+        66,
+    ]
+
+
+async def test_announcement_ai_revision(team, api, bot, send, monkeypatch):
+    def draft(**args):
+        fn = dict(name="draft_announcement", arguments=json.dumps(args))
+        return dict(tool_calls=[dict(function=fn)])
+
+    ai = AsyncMock(
+        side_effect=[
+            draft(text="Bring bibs to training tomorrow."),
+            draft(text="Bring bibs!"),
+            draft(text="Unauthorized", group=True),
+        ]
+    )
+    monkeypatch.setattr(hybrid, "complete", ai)
+    first = await send("Announce tomorrow's training instructions to the full team")
+    assert "Bring bibs" in first["text"]
+    assert "Bring bibs" in ai.await_args.args[1][1]["content"]
+    both = await send(button(first, "Include"), callback=True)
+    revised = await send("Make it shorter")
+    assert (
+        revised["text"].endswith("Bring bibs!\n- Player 11")
+        and "Telegram group: Team" in revised["text"]
+    )
+    assert "expired" in (await send(button(both, "Confirm"), callback=True))["text"]
+    private = await send(button(revised, "Exclude"), callback=True)
+    await send(button(private, "Confirm"), callback=True)
+    assert not (await send("Announce that"))["buttons"]
+    assert "draft_announcement" not in [
+        t["function"]["name"] for t in hybrid.tools("member", None)
+    ]
+    sent = await drain(api, bot)
+    assert sorted(tg for tg, text in sent if text == "Bring bibs!\n- Player 11") == [
+        11,
+        22,
+        33,
+        44,
+        55,
+        66,
+    ]
+    assert all(
+        text != "Bring bibs to training tomorrow.\n- Player 11" for _, text in sent
+    )
+
+
+async def test_announcement_cancel_and_revoked_admin(team, api, bot, send):
+    prompt = await send("/announcement")
+    await drain(api, bot)
+    assert "cancelled" in (await send("/cancel"))["text"]
+    assert "expired" in (await send("old reply", reply=prompt))["text"]
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE players SET role='admin' WHERE tg=22")
+    draft = await send("/announcement Test broadcast", tg=22)
+    confirm = button(draft, "Confirm")
+    assert "expired" in (await send(confirm, callback=True))["text"]
+    await send(confirm, tg=22, callback=True)
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE players SET role='member' WHERE tg=22")
+    assert not any(
+        text == "Test broadcast\n- Player 22" for _, text in await drain(api, bot)
+    )
+    async with api.db.transaction() as tx:
+        assert (await tx.one("SELECT skipped FROM reminder_runs"))["skipped"] == 6
+
+
+async def test_edit_ai_announcement_directly(team, api, bot, send, monkeypatch):
+    fn = dict(
+        name="draft_announcement", arguments=json.dumps({"text": "Settle by Sunday."})
+    )
+    ai = AsyncMock(return_value=dict(tool_calls=[dict(function=fn)]))
+    monkeypatch.setattr(hybrid, "complete", ai)
+    preview = await send("Announce the Splitwise deadline")
+    both = await send(button(preview, "Include"), callback=True)
+    await drain(api, bot)
+    edit = button(both, "Edit message")
+    assert "expired" in (await send(edit, tg=22, callback=True))["text"]
+    prompt = await send(edit, callback=True)
+    assert prompt["text"].endswith("Settle by Sunday.")
+    await drain(api, bot)
+    assert "expired" in (await send(button(both, "Confirm"), callback=True))["text"]
+    replacement = "Please settle Splitwise by Friday.\nThanks!"
+    revised = await send(replacement, reply=prompt)
+    replacement += "\n- Player 11"
+    assert revised["text"].endswith(replacement)
+    assert "Telegram group: Team" in revised["text"]
+    assert "expired" in (await send("Late edit", reply=prompt))["text"]
+    ai.assert_awaited_once()
+    assert not any(text == replacement for _, text in await drain(api, bot))
+    await send(button(revised, "Confirm"), callback=True)
+    sent = await drain(api, bot)
+    assert sorted(tg for tg, text in sent if text == replacement) == [
+        -1000,
+        11,
+        22,
+        33,
+        44,
+        55,
+        66,
+    ]
+    assert all(text != "Settle by Sunday.\n- Player 11" for _, text in sent)
+
+
+async def test_edit_announcement_without_group(team, api, bot, send):
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE reminder_settings SET connected=0")
+    preview = await send("/announcement First")
+    prompt = await send(button(preview, "Edit message"), callback=True)
+    await drain(api, bot)
+    revised = await send("Second", reply=prompt)
+    assert "Unavailable" in revised["text"] and revised["text"].endswith(
+        "Second\n- Player 11"
+    )
+    await send(button(revised, "Edit message"), callback=True)
+    assert "cancelled" in (await send("/cancel"))["text"]
+    assert "expired" in (await send(button(revised, "Confirm"), callback=True))["text"]
+
+
+async def test_edit_prompt_removed_after_preview_update(team, api, bot, send):
+    preview = await send("/announcement Original")
+    bot.send_message.return_value = SimpleNamespace(message_id=42)
+    await drain(api, bot)
+    prompt = await send(button(preview, "Edit message"), callback=True, menu_id=42)
+    bot.send_message.return_value = SimpleNamespace(message_id=123)
+    await drain(api, bot)
+    await send("x" * 4000, reply=prompt)
+    await drain(api, bot)
+    bot.delete_message.assert_not_awaited()
+    revised = await send("Updated", reply=prompt)
+    bot.delete_message.assert_not_awaited()
+    await drain(api, bot)
+    update = bot.edit_message_text.await_args.kwargs
+    assert update["message_id"] == 42 and update["text"] == revised["text"]
+    bot.delete_message.assert_awaited_once_with(chat_id=11, message_id=123)
+
+
+async def test_announcement_signed_by_sending_admin(team, api, bot, send):
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE players SET role='admin', name='Alex Lee' WHERE tg=22")
+    draft = await send("/announcement Test announcement", tg=22)
+    expected = "Test announcement\n- Alex Lee"
+    assert draft["text"].endswith(expected)
+    await send(button(draft, "Confirm"), tg=22, callback=True)
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE players SET name='Alex' WHERE tg=22")
+    assert (11, expected) in await drain(api, bot)

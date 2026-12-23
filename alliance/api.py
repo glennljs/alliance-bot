@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import json
+import logging
 from contextlib import asynccontextmanager
 
 from aiogram import Bot
@@ -13,9 +14,21 @@ from sqlalchemy.exc import IntegrityError
 
 from .attendance import apply, parse, snapshot
 from .chat import deliver_one, extract, process_one, worker
+from .commands import sync_commands
 from .core import DB, Problem, Settings, require
 from .reminders import scheduler
 from .sheets import publisher
+
+
+async def sync_startup_commands(bot):
+    try:
+        await sync_commands(bot)
+    except Exception as exc:
+        # Avoid logging request URLs that may contain the bot token.
+        logging.getLogger(__name__).warning(
+            "Telegram command menu sync failed (%s). Retry with python -m alliance.cli commands.",
+            type(exc).__name__,
+        )
 
 
 async def body(request):
@@ -34,6 +47,7 @@ def create_app(cfg=None, workers=True):
         if workers:
             bot = Bot(db.cfg.telegram_bot_token)
             tasks = [
+                asyncio.create_task(sync_startup_commands(bot)),
                 asyncio.create_task(scheduler(db)),
                 asyncio.create_task(worker(process_one, db, bot)),
                 asyncio.create_task(worker(deliver_one, db, bot)),
