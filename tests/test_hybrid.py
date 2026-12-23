@@ -8,7 +8,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from conftest import act, create, login, state, submitted_registration
 
 from alliance import hybrid
-from alliance.chat import deliver_one, process_one
+from alliance.chat import deliver_message, deliver_one, process_one
 
 
 @pytest.fixture
@@ -1119,3 +1119,27 @@ async def test_change_query_filters_after_kickoff(team):
         ]
         with pytest.raises(hybrid.Problem):
             report("all")
+
+
+@pytest.mark.parametrize("answer", ["**No**", r"\*\*No\*\*"])
+async def test_telegram_bold_answer(answer):
+    bot = AsyncMock()
+    body = dict(text=f"Only {answer} for **A & B** <team>.", view={"hybrid": {}})
+    expected = "Only <b>No</b> for <b>A &amp; B</b> &lt;team&gt;."
+    await deliver_message(bot, 11, body, None, False)
+    bot.send_message.assert_awaited_once_with(
+        11, expected, reply_markup=None, parse_mode="HTML"
+    )
+    body["menu_message"] = 42
+    await deliver_message(bot, 11, body, None, False)
+    bot.edit_message_text.assert_awaited_once_with(
+        chat_id=11, message_id=42, text=expected, reply_markup=None, parse_mode="HTML"
+    )
+
+
+@pytest.mark.parametrize("view", [None, {"hybrid": {}, "token": "draft"}])
+async def test_telegram_preserves_literal_text(view):
+    bot = AsyncMock()
+    text = "**No** & <team>"
+    await deliver_message(bot, 11, dict(text=text, view=view), None, False)
+    bot.send_message.assert_awaited_once_with(11, text, reply_markup=None)
