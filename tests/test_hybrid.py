@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.types import InputRichMessage
 from conftest import act, create, login, state, submitted_registration
 
 from alliance import hybrid
@@ -1124,22 +1125,74 @@ async def test_change_query_filters_after_kickoff(team):
 @pytest.mark.parametrize("answer", ["**No**", r"\*\*No\*\*"])
 async def test_telegram_bold_answer(answer):
     bot = AsyncMock()
-    body = dict(text=f"Only {answer} for **A & B** <team>.", view={"hybrid": {}})
-    expected = "Only <b>No</b> for <b>A &amp; B</b> &lt;team&gt;."
+    body = dict(text=f"Only {answer} for **A & B**.", view={"hybrid": {}})
+    expected = InputRichMessage(markdown="Only **No** for **A & B**.")
     await deliver_message(bot, 11, body, None, False)
-    bot.send_message.assert_awaited_once_with(
-        11, expected, reply_markup=None, parse_mode="HTML"
+    bot.send_rich_message.assert_awaited_once_with(
+        11, rich_message=expected, reply_markup=None
     )
     body["menu_message"] = 42
     await deliver_message(bot, 11, body, None, False)
     bot.edit_message_text.assert_awaited_once_with(
-        chat_id=11, message_id=42, text=expected, reply_markup=None, parse_mode="HTML"
+        chat_id=11, message_id=42, rich_message=expected, reply_markup=None
     )
+
+
+async def test_native_markdown_passes_through():
+    bot = AsyncMock()
+    text = "# RSVP\n- *Yes*\n- ~~No~~\n\n> [Details](https://example.org)"
+    await deliver_message(bot, 11, dict(text=text, view={"hybrid": {}}), None, False)
+    assert bot.send_rich_message.await_args.kwargs["rich_message"].markdown == text
+    bot.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("edit", [True, False])
+async def test_rich_message_rejected(edit):
+    bot = AsyncMock()
+    body = dict(text="**No**", view={"hybrid": {}})
+    error = TelegramBadRequest(method=None, message="Bad Request: invalid rich message")
+    if edit:
+        body["menu_message"] = 42
+        bot.edit_message_text.side_effect = [error, True]
+    else:
+        bot.send_rich_message.side_effect = error
+    await deliver_message(bot, 11, body, None, False)
+    if edit:
+        assert bot.edit_message_text.await_count == 2
+        bot.edit_message_text.assert_awaited_with(
+            chat_id=11, message_id=42, text="**No**", reply_markup=None
+        )
+        bot.send_message.assert_not_awaited()
+    else:
+        bot.send_rich_message.assert_awaited_once()
+        bot.send_message.assert_awaited_once_with(11, "**No**", reply_markup=None)
 
 
 @pytest.mark.parametrize("view", [None, {"hybrid": {}, "token": "draft"}])
 async def test_telegram_preserves_literal_text(view):
     bot = AsyncMock()
-    text = "**No** & <team>"
+    text = "**No** & team"
     await deliver_message(bot, 11, dict(text=text, view=view), None, False)
     bot.send_message.assert_awaited_once_with(11, text, reply_markup=None)
+
+
+@pytest.mark.parametrize(
+    "text", ["<tg-button>Go</tg-button>", "![A](https://example.org/a)"]
+)
+async def test_model_controls_and_media_stay_literal(text):
+    bot = AsyncMock()
+    await deliver_message(bot, 11, dict(text=text, view={"hybrid": {}}), None, False)
+    bot.send_rich_message.assert_not_awaited()
+    bot.send_message.assert_awaited_once_with(11, text, reply_markup=None)
+
+
+async def test_rich_network_error_does_not_duplicate_send():
+    bot = AsyncMock()
+    bot.send_rich_message.side_effect = TelegramNetworkError(
+        method=None, message="offline"
+    )
+    with pytest.raises(TelegramNetworkError):
+        await deliver_message(
+            bot, 11, dict(text="**No**", view={"hybrid": {}}), None, False
+        )
+    bot.send_message.assert_not_awaited()

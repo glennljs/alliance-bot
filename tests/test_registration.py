@@ -35,7 +35,12 @@ def telegram(api, cfg):
         sent.append((message, reply_markup))
         return SimpleNamespace(message_id=message["message_id"])
 
-    async def edit(*, chat_id, message_id, text, reply_markup):
+    async def deliver_rich(tg, *, rich_message, reply_markup):
+        return await deliver(tg, rich_message.markdown, reply_markup=reply_markup)
+
+    async def edit(*, chat_id, message_id, reply_markup, text=None, rich_message=None):
+        if rich_message is not None:
+            text = rich_message.markdown
         message = {**messages[chat_id, message_id][0], "text": text}
         messages[chat_id, message_id] = (message, reply_markup)
         sent.append((message, reply_markup))
@@ -45,6 +50,7 @@ def telegram(api, cfg):
 
     bot = AsyncMock()
     bot.send_message.side_effect = deliver
+    bot.send_rich_message.side_effect = deliver_rich
     bot.edit_message_text.side_effect = edit
     bot.edit_message_reply_markup.side_effect = clear_keyboard
 

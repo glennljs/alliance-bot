@@ -1,7 +1,6 @@
 """Durable private chat inbox. Commit each mutation and its outgoing reply together."""
 
 import asyncio
-import html
 import json
 import logging
 import re
@@ -16,7 +15,13 @@ from aiogram.exceptions import (
     TelegramForbiddenError,
     TelegramMigrateToChat,
 )
-from aiogram.types import ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from aiogram.types import (
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputRichMessage,
+    Update,
+)
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
@@ -770,25 +775,30 @@ async def refresh_view(tx, tg, body):
     return True
 
 
-BOLD = re.compile(r"(\*\*|\\\*\\\*)([^\n*]+?)\1")
-
-
-def telegram_text(body):
-    text = body["text"]
-    view = body.get("view") or {}
-    # Confirmation previews must preserve the exact text being approved.
-    if "hybrid" in view and not view.get("token"):
-        formatted, count = BOLD.subn(r"<b>\2</b>", html.escape(text, quote=False))
-        if count:
-            return formatted, {"parse_mode": "HTML"}
-    return text, {}
-
-
 async def deliver_message(bot, tg, body, markup, prompt):
-    if (body.get("view") or {}).get("link"):
+    view = body.get("view") or {}
+    if view.get("link"):
         me = await bot.get_me()
         body["text"] = body["text"].replace("@BotUsername", f"@{me.username}")
-    text, formatting = telegram_text(body)
+    text = body["text"]
+    # Keep previews literal and prevent model-supplied HTML controls or media.
+    if (
+        "hybrid" in view
+        and not view.get("token")
+        and not re.search(r"<[a-zA-Z!/]|!\[", text)
+    ):
+        # Older model replies sometimes escaped both bold delimiters.
+        markdown = re.sub(r"\\\*\\\*([^*\n]+?)\\\*\\\*", r"**\1**", text)
+        rich = InputRichMessage(markdown=markdown)
+        try:
+            return await send_or_edit(bot, tg, body, markup, prompt, rich)
+        except TelegramBadRequest:
+            # Telegram rejected the rich request. Retry once as literal text.
+            pass
+    return await send_or_edit(bot, tg, body, markup, prompt)
+
+
+async def send_or_edit(bot, tg, body, markup, prompt, rich=None):
     if message_id := body.get("menu_message"):
         try:
             if prompt:
@@ -797,9 +807,8 @@ async def deliver_message(bot, tg, body, markup, prompt):
                 await bot.edit_message_text(
                     chat_id=tg,
                     message_id=message_id,
-                    text=text,
                     reply_markup=markup,
-                    **formatting,
+                    **({"rich_message": rich} if rich else {"text": body["text"]}),
                 )
                 return message_id
         except TelegramBadRequest as exc:
@@ -809,7 +818,10 @@ async def deliver_message(bot, tg, body, markup, prompt):
                     return message_id
             elif not any(reason in error for reason in UNEDITABLE_MESSAGE):
                 raise
-    sent = await bot.send_message(tg, text, reply_markup=markup, **formatting)
+    if rich:
+        sent = await bot.send_rich_message(tg, rich_message=rich, reply_markup=markup)
+    else:
+        sent = await bot.send_message(tg, body["text"], reply_markup=markup)
     return sent.message_id
 
 
