@@ -42,6 +42,7 @@ class Storage(BaseSettings):
 class Settings(Storage):
     google_spreadsheet_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]*$")
     google_sheet_id: int | None = Field(default=None, ge=0)
+    google_service_account_base64: str = Field(default="", repr=False)
     google_service_account_file: str = Field(default="", repr=False)
 
     openrouter_api_key: str = Field(default="", repr=False)
@@ -56,7 +57,7 @@ class Settings(Storage):
         return bool(
             self.google_spreadsheet_id
             and self.google_sheet_id is not None
-            and self.google_service_account_file
+            and (self.google_service_account_base64 or self.google_service_account_file)
         )
 
 

@@ -1,6 +1,7 @@
 """Publish committed team snapshots from the single Alliance server."""
 
 import asyncio
+import base64
 import json
 import logging
 import random
@@ -24,10 +25,25 @@ class SheetSetupError(Exception):
     """Only static, operator-facing messages may be used here."""
 
 
-def upload(cfg, rendered, timestamp, first):
-    credentials = Credentials.from_service_account_file(
+def load_credentials(cfg):
+    if cfg.google_service_account_base64:
+        try:
+            raw = base64.b64decode(
+                cfg.google_service_account_base64.strip(), validate=True
+            )
+            info = json.loads(raw)
+            if not isinstance(info, dict) or info.get("type") != "service_account":
+                raise ValueError
+            return Credentials.from_service_account_info(info, scopes=[SCOPE])
+        except (TypeError, ValueError):
+            raise SheetSetupError("Check GOOGLE_SERVICE_ACCOUNT_BASE64.") from None
+    return Credentials.from_service_account_file(
         cfg.google_service_account_file, scopes=[SCOPE]
     )
+
+
+def upload(cfg, rendered, timestamp, first):
+    credentials = load_credentials(cfg)
     url = "https://sheets.googleapis.com/v4/spreadsheets/" + cfg.google_spreadsheet_id
     with AuthorizedSession(credentials) as session:
         response = session.get(

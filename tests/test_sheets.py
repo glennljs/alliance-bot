@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import threading
 from contextlib import nullcontext
@@ -12,6 +13,36 @@ from alliance.chat import manual, process_one
 from alliance.cli import seed
 from alliance.core import DB, Problem
 from alliance.sheet_matrix import batch, matrix
+
+
+def test_sheet_credential_precedence(cfg, monkeypatch):
+    cfg.google_spreadsheet_id = "test"
+    cfg.google_sheet_id = 0
+    cfg.google_service_account_base64 = cfg.google_service_account_file = ""
+    assert not cfg.sheets_enabled
+    file_loader = Mock()
+    info_loader = Mock()
+    monkeypatch.setattr(sheets.Credentials, "from_service_account_file", file_loader)
+    monkeypatch.setattr(sheets.Credentials, "from_service_account_info", info_loader)
+    info = {"type": "service_account", "private_key": "first\nsecond"}
+    encoded = base64.b64encode(json.dumps(info).encode()).decode()
+    cfg.google_service_account_base64 = encoded
+    assert cfg.sheets_enabled and encoded not in repr(cfg)
+    cfg.google_service_account_file = "fallback.json"
+    assert sheets.load_credentials(cfg) is info_loader.return_value
+    info_loader.assert_called_once_with(info, scopes=[sheets.SCOPE])
+    for invalid in ("secret!", "e30=", "bm90IGpzb24="):
+        cfg.google_service_account_base64 = invalid
+        with pytest.raises(
+            sheets.SheetSetupError, match="GOOGLE_SERVICE_ACCOUNT_BASE64"
+        ) as error:
+            sheets.load_credentials(cfg)
+        assert invalid not in str(error.value)
+    file_loader.assert_not_called()
+    cfg.google_service_account_base64 = ""
+    assert cfg.sheets_enabled
+    assert sheets.load_credentials(cfg) is file_loader.return_value
+    file_loader.assert_called_once_with("fallback.json", scopes=[sheets.SCOPE])
 
 
 def enable(db):
