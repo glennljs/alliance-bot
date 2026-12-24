@@ -176,7 +176,26 @@ The only static mount is `/app/` from web/dist. The [Telegram launch signature](
 
 Set `LOG_LEVEL` in `.env` or the process environment to `DEBUG` (the current default), `INFO`, `WARNING`, `ERROR` or `CRITICAL`. Values are case-insensitive; invalid values stop server startup. Restart the server after changing it.
 
-During the server lifespan, `alliance` application logs go to stderr with severity and logger name. This does not change root, HTTP client or Uvicorn logging, enable access logs, or change CLI command output. `DEBUG` permits existing and future debug statements; it does not add new diagnostic events (there are currently no application debug statements). Use `INFO` for quieter logging. Keep logs private and never add credentials, token-bearing URLs or message payloads to debug statements.
+During the server lifespan, `alliance` application logs go to stderr with severity and logger name. This does not change root, HTTP client or Uvicorn logging, enable access logs, or change CLI command output. Use `INFO` to suppress diagnostic events, or `WARNING` to suppress the startup summary too.
+
+Before starting workers, one INFO summary reports only configured/missing status for Telegram token/webhook secret, OpenRouter key/model, Sheets spreadsheet/tab/credentials, and the computed Sheets enabled flag. `configured` means a value is present—not that credentials, files, permissions, connectivity, or webhook registration were verified. It says nothing about the source or freshness of settings. Required-setting validation still fails before this summary.
+
+Example messages (values are statuses/counts, never configuration or request contents):
+
+```text
+INFO alliance.api: Startup configuration: telegram_token=configured telegram_webhook_secret=configured openrouter_key=missing openrouter_model=configured sheets_spreadsheet=missing sheets_tab=missing sheets_credentials=missing sheets_enabled=false
+DEBUG alliance.chat: Chat handler: route=manual outcome=handled
+DEBUG alliance.chat: Chat model request started
+DEBUG alliance.chat: Chat model request completed: outcome=fallback
+DEBUG alliance.reminders: Reminder schedule queued: eligible_recipients=3
+DEBUG alliance.sheets: Sheets upload started: first=false forced=false retry=true
+DEBUG alliance.sheets: Sheets publish recorded: outcome=published failures=0
+DEBUG alliance.sheets: Sheets publish skipped: reason=unchanged
+```
+
+Manual handler outcomes are `handled` or `rejected` (validation/access errors); they are not Telegram delivery confirmations. Model outcomes are `response` or `fallback`, before revalidating and saving the reply, not proof a response was accepted or delivered. Reminder counts describe eligible recipients when a new automatic run commits, not successful deliveries; off/no-due/already-queued polls stay silent. Sheets logs describe upload attempts, recorded success/failure counts, and unchanged-content skips on event-driven refreshes; `first` means a changed destination, `forced` a requested refresh, and `retry` prior failures. Idle chat polls are silent. Reminder errors retain a fixed ERROR message without exception details or traceback.
+
+Keep logs private. These diagnostics omit messages, prompts, names/IDs, secrets, URLs, credential/database paths, spreadsheet identifiers and arbitrary exception text. They deliberately do not trace individual delivery attempts, group-link handling, or every internal decision; do not enable dependency request/payload logging to fill those gaps.
 
 ## Google Sheets attendance
 

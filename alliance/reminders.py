@@ -201,7 +201,7 @@ async def schedule_due(db):
         if not event or timestamp(tx, start) != deadline + 86400:
             return
         targets = await recipients(tx, event["id"], config["audience"])
-        await enqueue(
+        run = await enqueue(
             tx,
             config,
             event,
@@ -211,6 +211,10 @@ async def schedule_due(db):
             config["audience"],
             targets,
         )
+    if run is not None:
+        logging.getLogger(__name__).debug(
+            "Reminder schedule queued: eligible_recipients=%d", len(targets)
+        )
 
 
 async def scheduler(db):
@@ -218,7 +222,7 @@ async def scheduler(db):
         try:
             await schedule_due(db)
         except Exception:
-            logging.getLogger(__name__).exception("Reminder scheduling failed")
+            logging.getLogger(__name__).error("Reminder scheduling failed")
         await asyncio.sleep(15)
 
 

@@ -179,12 +179,19 @@ async def publish_once(db):
         ):
             async with db.transaction() as tx:
                 await tx.run("UPDATE sheet_sync SET published=?", state["revision"])
+            log.debug("Sheets publish skipped: reason=unchanged")
             return 0
 
         # A timeout may mean Google applied the batch. Even a later revert must republish.
         async with db.transaction() as tx:
             await tx.run("UPDATE sheet_sync SET content_hash=NULL")
         timestamp = now.strftime("%d %b %Y %H:%M:%S %Z")
+        log.debug(
+            "Sheets upload started: first=%s forced=%s retry=%s",
+            str(first).lower(),
+            str(bool(force)).lower(),
+            str(bool(state["failures"])).lower(),
+        )
         await asyncio.to_thread(upload, cfg, rendered, timestamp, first)
     except HTTPError as exc:
         error = f"HTTP {exc.response.status_code}"
@@ -196,7 +203,15 @@ async def publish_once(db):
         error = type(exc).__name__
     if error:
         log.warning("Sheets publish failed (%s)", error)
-    return await record_result(db, state, destination, content_hash, timestamp, error)
+    failures = await record_result(
+        db, state, destination, content_hash, timestamp, error
+    )
+    log.debug(
+        "Sheets publish recorded: outcome=%s failures=%d",
+        "failed" if error else "published",
+        failures,
+    )
+    return failures
 
 
 async def next_refresh(db, started):

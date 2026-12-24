@@ -608,6 +608,7 @@ async def _process_one(db, bot, scope):
                     text == "/cancel" or msg["guided_reply"] == guided["prompt_message"]
                 ):
                     menu_message = guided["menu_message"]
+            outcome = "handled"
             try:
                 async with tx.conn.begin_nested():
                     response = await manual(tx, p, msg)
@@ -619,6 +620,7 @@ async def _process_one(db, bot, scope):
                 Problem,
                 IntegrityError,
             ) as exc:
+                outcome = "rejected"
                 # A late tap or invalid reply must not replace a screen that already moved on.
                 menu_message = None
                 response = (
@@ -632,6 +634,9 @@ async def _process_one(db, bot, scope):
                     [],
                 )
             await finish(tx, job, msg, response, menu_message)
+            logging.getLogger(__name__).debug(
+                "Chat handler: route=manual outcome=%s", outcome
+            )
             return True
 
         if not linking:
@@ -651,6 +656,7 @@ async def _process_one(db, bot, scope):
         return True
 
     # Release SQLite during network I/O. Competing workers can only finish once.
+    logging.getLogger(__name__).debug("Chat model request started")
     response = None
     typing = asyncio.create_task(show_typing(bot, msg["tg"])) if bot else None
     try:
@@ -675,6 +681,10 @@ async def _process_one(db, bot, scope):
         if typing is not None:
             typing.cancel()
             await asyncio.gather(typing, return_exceptions=True)
+    logging.getLogger(__name__).debug(
+        "Chat model request completed: outcome=%s",
+        "fallback" if response is None else "response",
+    )
     async with db.transaction() as tx:
         if not await tx.one(
             "SELECT id FROM updates WHERE id=? AND payload IS NOT NULL", job["id"]

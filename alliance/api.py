@@ -45,6 +45,27 @@ def create_app(cfg=None, workers=True):
     @asynccontextmanager
     async def lifespan(app):
         with application_logging(db.cfg.log_level):
+            config = db.cfg
+
+            def presence(value):
+                return "configured" if value else "missing"
+
+            logging.getLogger(__name__).info(
+                "Startup configuration: telegram_token=%s telegram_webhook_secret=%s "
+                "openrouter_key=%s openrouter_model=%s sheets_spreadsheet=%s "
+                "sheets_tab=%s sheets_credentials=%s sheets_enabled=%s",
+                presence(config.telegram_bot_token),
+                presence(config.telegram_webhook_secret),
+                presence(config.openrouter_api_key),
+                presence(config.openrouter_model),
+                presence(config.google_spreadsheet_id),
+                presence(config.google_sheet_id is not None),
+                presence(
+                    config.google_service_account_base64
+                    or config.google_service_account_file
+                ),
+                str(config.sheets_enabled).lower(),
+            )
             async with running(app):
                 yield
 

@@ -137,6 +137,54 @@ def button(msg, label):
     return next(v for row in msg["buttons"] for t, v in row if label in t)
 
 
+@pytest.mark.parametrize("level", ["DEBUG", "INFO"])
+async def test_scheduler_logs_only_new_work(team, api, capsys, monkeypatch, level):
+    from alliance.logging import application_logging
+
+    async with api.db.transaction() as tx:
+        await tx.run("UPDATE reminder_settings SET mode='private',audience='attending'")
+        await tx.run(
+            "UPDATE events SET title='PRIVATE_EVENT',location='PRIVATE_LOCATION'"
+        )
+    with application_logging(level):
+        monkeypatch.setattr(reminders, "now", lambda: team - 60)
+        await reminders.schedule_due(api.db)
+        assert capsys.readouterr().err == ""
+        monkeypatch.setattr(reminders, "now", lambda: team)
+        await reminders.schedule_due(api.db)
+        output = capsys.readouterr().err
+        assert ("Reminder schedule queued: eligible_recipients=3" in output) == (
+            level == "DEBUG"
+        )
+        assert "PRIVATE" not in output and "Player" not in output
+        await reminders.schedule_due(api.db)
+        assert capsys.readouterr().err == ""
+        async with api.db.transaction() as tx:
+            await tx.run("UPDATE reminder_settings SET mode='off'")
+        await reminders.schedule_due(api.db)
+        assert capsys.readouterr().err == ""
+
+
+async def test_scheduler_failure_omits_exception_details(api, monkeypatch, capsys):
+    from alliance.logging import application_logging
+
+    monkeypatch.setattr(
+        reminders,
+        "schedule_due",
+        AsyncMock(side_effect=RuntimeError("PRIVATE_DATABASE_URI")),
+    )
+    monkeypatch.setattr(
+        reminders.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with application_logging("DEBUG"):
+        with pytest.raises(asyncio.CancelledError):
+            await reminders.scheduler(api.db)
+    output = capsys.readouterr().err
+    assert "ERROR alliance.reminders: Reminder scheduling failed" in output
+    assert "PRIVATE" not in output
+    assert "Traceback" not in output
+
+
 async def test_manual_private(team, api, bot, send):
     assert "Only team admins" in (await send("/remind", 22))["text"]
     menu = await send("/remind")
