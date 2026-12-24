@@ -55,6 +55,63 @@ def values(rows):
     return [[next(iter(c["userEnteredValue"].values())) for c in row] for row in rows]
 
 
+@pytest.mark.parametrize("level", ["DEBUG", "INFO"])
+async def test_publish_diagnostics_are_safe_and_level_filtered(
+    api, monkeypatch, capsys, level
+):
+    from alliance.logging import application_logging
+
+    db = api.db
+    enable(db)
+    db.cfg.google_spreadsheet_id = "PRIVATE_SPREADSHEET"
+    db.cfg.google_service_account_file = "/PRIVATE_CREDENTIAL_PATH"
+    async with db.transaction() as tx:
+        await tx.identify(11, "PRIVATE_NAME")
+    upload = Mock()
+    monkeypatch.setattr(sheets, "upload", upload)
+    with application_logging(level):
+        assert await sheets.publish_once(db) == 0
+        output = capsys.readouterr().err
+        assert (
+            "Sheets upload started: first=true forced=false retry=false" in output
+        ) == (level == "DEBUG")
+        assert ("Sheets publish recorded: outcome=published failures=0" in output) == (
+            level == "DEBUG"
+        )
+        assert "PRIVATE" not in output
+        assert await sheets.publish_once(db) == 0
+        output = capsys.readouterr().err
+        assert ("Sheets publish skipped: reason=unchanged" in output) == (
+            level == "DEBUG"
+        )
+        assert "PRIVATE" not in output
+        upload.assert_called_once()
+        async with db.transaction() as tx:
+            await tx.run(
+                "INSERT INTO sheet_requests SELECT id,0 FROM players WHERE tg=11"
+            )
+        upload.side_effect = TimeoutError("PRIVATE_REQUEST_URL")
+        assert await sheets.publish_once(db) == 1
+        output = capsys.readouterr().err
+        assert (
+            "Sheets upload started: first=false forced=true retry=false" in output
+        ) == (level == "DEBUG")
+        assert ("Sheets publish recorded: outcome=failed failures=1" in output) == (
+            level == "DEBUG"
+        )
+        assert "PRIVATE" not in output
+        upload.side_effect = None
+        assert await sheets.publish_once(db) == 0
+        output = capsys.readouterr().err
+        assert (
+            "Sheets upload started: first=false forced=false retry=true" in output
+        ) == (level == "DEBUG")
+        assert ("Sheets publish recorded: outcome=published failures=0" in output) == (
+            level == "DEBUG"
+        )
+        assert "PRIVATE" not in output
+
+
 async def test_fixture_and_destination(api, monkeypatch):
     enable(api.db)
     seed(api.db.cfg)

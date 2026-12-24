@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from urllib.parse import parse_qsl
 from zoneinfo import ZoneInfo
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -40,6 +40,7 @@ class Storage(BaseSettings):
 
 
 class Settings(Storage):
+    log_level: str = "DEBUG"
     google_spreadsheet_id: str = Field(default="", pattern=r"^[a-zA-Z0-9_-]*$")
     google_sheet_id: int | None = Field(default=None, ge=0)
     google_service_account_base64: str = Field(default="", repr=False)
@@ -51,6 +52,14 @@ class Settings(Storage):
     telegram_webhook_secret: str = Field(pattern=r"^[a-zA-Z0-9_-]{24,256}$", repr=False)
     owner_telegram_id: int = Field(gt=0, lt=2**53)
     public_base_url: str = Field(pattern=r"^https://[A-Za-z0-9.-]+(:\d+)?$")
+
+    @field_validator("log_level")
+    @classmethod
+    def normalize_log_level(cls, value):
+        value = value.upper()
+        if value not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError("Use DEBUG, INFO, WARNING, ERROR or CRITICAL")
+        return value
 
     @property
     def sheets_enabled(self):

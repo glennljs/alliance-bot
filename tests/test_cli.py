@@ -40,7 +40,7 @@ async def test_telegram_commands(cfg, monkeypatch, action):
 
 
 @pytest.mark.parametrize("failure", [False, True])
-async def test_worker_startup_syncs_menu(cfg, monkeypatch, caplog, failure):
+async def test_worker_startup_syncs_menu(cfg, monkeypatch, capsys, failure):
     bot = AsyncMock()
     if failure:
         bot.set_my_commands.side_effect = TimeoutError("private request URL")
@@ -55,8 +55,9 @@ async def test_worker_startup_syncs_menu(cfg, monkeypatch, caplog, failure):
         assert "announcement" in [item.command for item in commands]
         bot.set_webhook.assert_not_awaited()
         bot.set_chat_menu_button.assert_not_awaited()
-        assert ("command menu sync failed" in caplog.text) == failure
-        assert "private request URL" not in caplog.text
+        output = capsys.readouterr().err
+        assert ("command menu sync failed" in output) == failure
+        assert "private request URL" not in output
     bot.session.close.assert_awaited_once()
 
 
