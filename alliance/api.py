@@ -16,6 +16,7 @@ from .attendance import apply, parse, snapshot
 from .chat import deliver_one, extract, process_one, worker
 from .commands import sync_commands
 from .core import DB, Problem, Settings, require
+from .logging import application_logging
 from .reminders import scheduler
 from .sheets import publisher
 
@@ -43,6 +44,12 @@ def create_app(cfg=None, workers=True):
 
     @asynccontextmanager
     async def lifespan(app):
+        with application_logging(db.cfg.log_level):
+            async with running(app):
+                yield
+
+    @asynccontextmanager
+    async def running(app):
         tasks = []
         if workers:
             bot = Bot(db.cfg.telegram_bot_token)

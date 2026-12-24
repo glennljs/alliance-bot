@@ -172,6 +172,12 @@ The bot syncs the default slash commands in the background on every worker start
 
 The only static mount is `/app/` from web/dist. The [Telegram launch signature](https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app) is checked server-side, with a five-minute freshness window. The app keeps a one-hour bearer session in memory. The database stores its digest. Every request resolves current access again. No public login or development bypass. Use the Telegram menu, including on desktop. In-app paths such as `/app/?event=1` and `/app/?page=Events` select authorized records only.
 
+## Application logging
+
+Set `LOG_LEVEL` in `.env` or the process environment to `DEBUG` (the current default), `INFO`, `WARNING`, `ERROR` or `CRITICAL`. Values are case-insensitive; invalid values stop server startup. Restart the server after changing it.
+
+During the server lifespan, `alliance` application logs go to stderr with severity and logger name. This does not change root, HTTP client or Uvicorn logging, enable access logs, or change CLI command output. `DEBUG` permits existing and future debug statements; it does not add new diagnostic events (there are currently no application debug statements). Use `INFO` for quieter logging. Keep logs private and never add credentials, token-bearing URLs or message payloads to debug statements.
+
 ## Google Sheets attendance
 
 Alliance publishes one protected **Attendance** tab from SQLite. It includes all non-cancelled events, member and invited guest display names, RSVP times and remarks, and historical rosters. Everyone with file access can see the entire matrix. The bot manages the whole tab, including its title, formatting and cell contents. Keep any separate planning records on another tab.
